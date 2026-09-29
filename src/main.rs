@@ -22,9 +22,11 @@ USAGE:
 OPTIONS:
     --listen <ADDR>          Address Arches connects to [default: 127.0.0.1:7878]
     --record <FILE>          Save each incoming stream to FILE (FILE.2, FILE.3, ... for later runs)
-    --replay <FILE>          Play back a recorded stream instead of listening
+    --replay <FILE>          Open a recorded stream at startup
     --replay-interval <MS>   Delay between replayed logging intervals [default: 20]
     -h, --help               Print this help
+
+Recordings can also be opened and saved from the File menu, or opened by dropping them on the window.
 ";
 
 struct Args {
@@ -74,12 +76,12 @@ fn main() -> anyhow::Result<()> {
         Box::new(move |cc| {
             let (tx, rx) = mpsc::channel();
             let ctx = cc.egui_ctx.clone();
-            let wake = Box::new(move || ctx.request_repaint());
-            match args.replay {
-                Some(path) => net::spawn_replay(path, args.replay_interval, tx, wake),
-                None => net::spawn_listener(args.listen, args.record, tx, wake),
+            let feed = net::Feed::new(tx, move || ctx.request_repaint());
+            net::spawn_listener(feed.clone(), args.listen, args.record);
+            if let Some(path) = args.replay {
+                net::spawn_replay(feed.clone(), path, Some(args.replay_interval));
             }
-            Ok(Box::new(app::ArchesApp::new(rx)))
+            Ok(Box::new(app::ArchesApp::new(rx, feed)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))

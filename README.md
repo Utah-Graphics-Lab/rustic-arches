@@ -11,6 +11,12 @@ cargo run --release -- --record run.arches   # also save each stream
 cargo run --release -- --replay run.arches   # play a recording back, no simulator needed
 ```
 
+Recordings can also be handled from the window:
+
+- **File ▸ Open recording…** (Ctrl/Cmd+O), or drop a `.arches` file on the window, loads a saved run. Turn on **File ▸ Animate replays** to play it back interval by interval instead.
+- **File ▸ Save run as…** (Ctrl/Cmd+S) saves the run on screen. Every live run is recorded to a temporary file as it arrives; saving moves it to the chosen file, and a run that is still going keeps recording there. An unsaved live run is discarded when the next run starts or the window closes.
+- The window keeps listening while a file is open; a new Arches run takes over the view when it connects.
+
 Then run Arches from the `live-stream` branch. It connects automatically, and if the visualizer isn't running it continues without it.
 
 | Arches param            | Default     | Meaning                                                     |

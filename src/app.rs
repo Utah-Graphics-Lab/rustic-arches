@@ -1,12 +1,19 @@
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
+use std::time::Duration;
 
-use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, TextureOptions, Ui};
+use eframe::egui::{self, Color32, ColorImage, Key, KeyboardShortcut, Modifiers, RichText, TextureHandle, TextureOptions, Ui};
 use egui_plot::{Legend, Line, Plot, PlotPoints};
 
 use crate::model::{CACHE_LEVELS, Run, Series};
-use crate::net::Event;
+use crate::net::{self, Event, Feed, Tagged};
 use crate::protocol::{Frame, Message};
 use crate::units_view::UnitsView;
+
+const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
+const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
+/// Delay per logging interval when "Animate replays" is on.
+const REPLAY_PACE: Duration = Duration::from_millis(20);
 
 enum Status {
     Starting,
@@ -16,18 +23,37 @@ enum Status {
     Failed(String),
 }
 
+/// Where the run on screen comes from.
+enum Source {
+    Live { id: u64 },
+    File { id: u64, path: PathBuf },
+}
+
+impl Source {
+    fn id(&self) -> u64 {
+        match self {
+            Source::Live { id } | Source::File { id, .. } => *id,
+        }
+    }
+}
+
 struct FrameView {
     texture: TextureHandle,
     cycle: u64,
 }
 
 pub struct ArchesApp {
-    rx: Receiver<Event>,
+    rx: Receiver<Tagged>,
+    feed: Feed,
     status: Status,
     listen_addr: Option<String>,
+    source: Option<Source>,
     run: Option<Run>,
     frame: Option<FrameView>,
     messages: Vec<String>,
+    /// Result of the last save, shown in the status bar.
+    save_note: Option<(bool, String)>,
+    animate_replays: bool,
     tab: Tab,
     units_view: UnitsView,
 }
@@ -39,17 +65,72 @@ enum Tab {
 }
 
 impl ArchesApp {
-    pub fn new(rx: Receiver<Event>) -> Self {
+    pub fn new(rx: Receiver<Tagged>, feed: Feed) -> Self {
         Self {
             rx,
+            feed,
             status: Status::Starting,
             listen_addr: None,
+            source: None,
             run: None,
             frame: None,
             messages: Vec::new(),
+            save_note: None,
+            animate_replays: false,
             tab: Tab::Charts,
             units_view: UnitsView::default(),
         }
+    }
+
+    fn open_file(&mut self, path: PathBuf) {
+        self.save_note = None;
+        net::spawn_replay(self.feed.clone(), path, self.animate_replays.then_some(REPLAY_PACE));
+    }
+
+    fn open_dialog(&mut self) {
+        let picked = rfd::FileDialog::new()
+            .set_title("Open Arches recording")
+            .add_filter("Arches recording", &["arches"])
+            .add_filter("All files", &["*"])
+            .pick_file();
+        if let Some(path) = picked {
+            self.open_file(path);
+        }
+    }
+
+    fn save_dialog(&mut self) {
+        let (Some(source), Some(run)) = (&self.source, &self.run) else { return };
+        let picked = rfd::FileDialog::new()
+            .set_title("Save run")
+            .set_file_name(default_file_name(run))
+            .add_filter("Arches recording", &["arches"])
+            .save_file();
+        let Some(mut dest) = picked else { return };
+        if dest.extension().is_none() {
+            dest.set_extension("arches");
+        }
+
+        let result = match source {
+            Source::Live { id } => self.feed.save_live(*id, &dest),
+            Source::File { path, .. } if same_file(path, &dest) => Ok(()),
+            Source::File { path, .. } => std::fs::copy(path, &dest).map(|_| ()),
+        };
+        let name = dest.display().to_string();
+        let note = match result {
+            Ok(()) => (true, format!("saved to {name}")),
+            Err(e) => (false, format!("could not save to {name}: {e}")),
+        };
+        self.note(note.1.clone());
+        self.save_note = Some(note);
+    }
+
+    /// For a live run: whether it is still only in a temporary file, or where it is being saved.
+    fn recording_state(&self) -> Option<(bool, String)> {
+        let Some(Source::Live { id }) = &self.source else { return None };
+        let guard = self.feed.recording.lock().unwrap();
+        let recording = guard.as_ref().filter(|r| r.source == *id)?;
+        let name = recording.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        Some((recording.temporary, name))
     }
 
     fn note(&mut self, message: String) {
@@ -61,29 +142,46 @@ impl ArchesApp {
     }
 
     fn handle_events(&mut self, ctx: &egui::Context) {
-        while let Ok(event) = self.rx.try_recv() {
+        while let Ok(Tagged { source, event }) = self.rx.try_recv() {
+            let active = self.source.as_ref().map(Source::id) == Some(source);
             match event {
                 Event::Listening(addr) => {
-                    self.status = Status::Listening(addr.clone());
+                    if self.source.is_none() {
+                        self.status = Status::Listening(addr.clone());
+                    }
                     self.listen_addr = Some(addr);
                 }
-                Event::Connected(peer) => {
-                    self.note(format!("connected: {peer}"));
-                    self.status = Status::Connected(peer);
-                }
-                Event::Disconnected(reason) => {
-                    let text = match reason {
-                        Some(reason) => format!("disconnected: {reason}"),
-                        None => "stream ended".to_owned(),
+                Event::Connected { peer, file } => {
+                    // the newest source takes over the view
+                    let text = match &file {
+                        Some(_) => format!("file: {peer}"),
+                        None => format!("live: {peer}"),
                     };
-                    self.note(text.clone());
-                    self.status = Status::Disconnected(text);
+                    self.note(format!("opened {text}"));
+                    self.status = Status::Connected(text);
+                    self.save_note = None;
+                    self.source = Some(match file {
+                        Some(path) => Source::File { id: source, path },
+                        None => Source::Live { id: source },
+                    });
                 }
                 Event::Error(e) => {
                     self.note(format!("error: {e}"));
-                    if matches!(self.status, Status::Starting) {
+                    if matches!(self.status, Status::Starting) || (active && self.run.is_none()) {
                         self.status = Status::Failed(e);
                     }
+                }
+                _ if !active => {} // a replaced source still draining
+                Event::Disconnected(reason) => {
+                    let is_file = matches!(self.source, Some(Source::File { .. }));
+                    let text = match (reason, is_file) {
+                        (Some(reason), true) => format!("could not read the whole file: {reason}"),
+                        (Some(reason), false) => format!("disconnected: {reason}"),
+                        (None, true) => "loaded from file".to_owned(),
+                        (None, false) => "stream ended".to_owned(),
+                    };
+                    self.note(text.clone());
+                    self.status = Status::Disconnected(text);
                 }
                 Event::Message(message) => self.handle_message(ctx, message),
             }
@@ -144,6 +242,22 @@ impl ArchesApp {
             ui.colored_label(color, "●");
             ui.label(text);
 
+            match (&self.save_note, self.recording_state()) {
+                (Some((false, error)), _) => {
+                    ui.colored_label(Color32::from_rgb(230, 80, 80), error);
+                }
+                (_, Some((true, _))) => {
+                    ui.weak("unsaved · File ▸ Save run as… to keep it");
+                }
+                (_, Some((false, name))) => {
+                    ui.weak(format!("saving to {name}"));
+                }
+                (Some((true, saved)), None) => {
+                    ui.weak(saved);
+                }
+                (None, None) => {}
+            }
+
             if let Some(run) = &self.run {
                 let h = &run.hello;
                 ui.separator();
@@ -181,6 +295,7 @@ impl ArchesApp {
             if let Some(addr) = &self.listen_addr {
                 ui.label(format!("Listening on {addr} (Arches: --live-host / --live-port)."));
             }
+            ui.label("Or open a saved run with File ▸ Open recording…, or drop one on this window.");
             self.message_log(ui);
             return;
         };
@@ -322,15 +437,70 @@ impl eframe::App for ArchesApp {
         let ctx = ui.ctx().clone();
         self.handle_events(&ctx);
 
+        let can_save = self.source.is_some() && self.run.is_some();
+        let mut open = ctx.input_mut(|i| i.consume_shortcut(&OPEN));
+        let mut save = ctx.input_mut(|i| i.consume_shortcut(&SAVE)) && can_save;
+        let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
+        let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+
         egui::Panel::top("status").show(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button("File", |ui| {
+                    open |= ui.add(egui::Button::new("Open recording…").shortcut_text(ui.ctx().format_shortcut(&OPEN))).clicked();
+                    save |= ui.add_enabled(can_save, egui::Button::new("Save run as…").shortcut_text(ui.ctx().format_shortcut(&SAVE))).clicked();
+                    ui.separator();
+                    ui.checkbox(&mut self.animate_replays, "Animate replays")
+                        .on_hover_text("Play recordings back one logging interval at a time instead of loading them at once");
+                    ui.separator();
+                    if ui.button("Quit").clicked() {
+                        ui.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+            });
             ui.add_space(4.0);
             self.top_bar(ui);
             ui.add_space(4.0);
         });
+
+        // native dialogs block, so run them after the menu has closed
+        if open {
+            self.open_dialog();
+        } else if save {
+            self.save_dialog();
+        } else if let Some(path) = dropped {
+            self.open_file(path);
+        }
+
+        if hovering_files {
+            let screen = ctx.content_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop-overlay")));
+            painter.rect_filled(screen, 0.0, Color32::from_black_alpha(180));
+            painter.text(screen.center(), egui::Align2::CENTER_CENTER, "Drop a recording to open it", egui::FontId::proportional(28.0), Color32::WHITE);
+        }
         egui::Panel::left("frame").resizable(true).default_size(440.0).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui));
         });
         egui::CentralPanel::default().show(ui, |ui| self.central(ui));
+    }
+
+    fn on_exit(&mut self) {
+        // an unsaved live run only exists in a temporary file
+        self.feed.discard_recording();
+    }
+}
+
+/// e.g. "trax-sponza-256x256.arches"
+fn default_file_name(run: &Run) -> String {
+    let h = &run.hello;
+    let name = format!("{}-{}-{}x{}", h.arch, h.scene, h.framebuffer_width, h.framebuffer_height);
+    let clean: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c.to_ascii_lowercase() } else { '_' }).collect();
+    format!("{clean}.arches")
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
     }
 }
 
