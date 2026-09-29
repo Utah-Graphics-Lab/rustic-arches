@@ -157,6 +157,21 @@ def main(stream_path, log_path, png_path=None):
         if hello["has_rt_core"] and "mrays" in r:
             c.close(f"{at} MRays/s", s["rtc"]["rays"] / (cycles / clock) / 1e6, r["mrays"], 0.51)
 
+    # 1b. per-unit counters sum to the chip-wide counters of the same interval
+    for s in stats:
+        units, at = s.get("units"), f"cycle {s['cycle']}"
+        if not units:
+            continue
+        for key in ("l1d", "l2", "l3"):
+            for field in ("hits", "half_misses", "misses", "mshr_stalls", "bytes_read"):
+                c.equal(f"{at} per-unit {key} {field}", sum(units[key][field]), s[key][field])
+        for field in ("bytes_read", "loads", "stores"):
+            c.equal(f"{at} per-unit dram {field}", sum(units["dram"][field]), s["dram"][field])
+        if hello["has_rt_core"]:
+            c.equal(f"{at} per-unit rays", sum(units["rtc"]["rays"]), s["rtc"]["rays"])
+        c.equal(f"{at} per-TP issued", sum(s["tp"]["issued_per_tp"]), sum(s["tp"]["issued"]))
+        c.equal(f"{at} TP count", len(s["tp"]["issued_per_tp"]), hello["num_tms"] * hello["num_tps"])
+
     # 2. streamed intervals sum to the end-of-run totals
     def total(path):
         v = 0

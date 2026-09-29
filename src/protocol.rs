@@ -32,6 +32,8 @@ pub struct Hello {
     pub framebuffer_width: u32,
     pub framebuffer_height: u32,
     pub has_rt_core: u32,
+    /// How many TMs (and so L1d caches) share one L2.
+    pub tms_per_l2: u32,
     pub dram: DramConfig,
     pub l3: CacheConfig,
     pub l2: CacheConfig,
@@ -74,6 +76,48 @@ pub struct Stats {
     pub tu: TextureLog,
     pub rtc: RtCoreLog,
     pub tp: TpLog,
+    pub units: UnitLogs,
+}
+
+/// Per-unit counters for one interval, indexed by unit (TM for L1d/RT core, L2 index, partition for L3/DRAM).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct UnitLogs {
+    pub l1d: UnitCacheLogs,
+    pub l2: UnitCacheLogs,
+    pub l3: UnitCacheLogs,
+    pub dram: UnitDramLogs,
+    pub rtc: UnitRtCoreLogs,
+}
+
+impl UnitLogs {
+    pub fn is_empty(&self) -> bool {
+        self.l1d.hits.is_empty() && self.dram.bytes_read.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct UnitCacheLogs {
+    pub hits: Vec<u64>,
+    pub half_misses: Vec<u64>,
+    pub misses: Vec<u64>,
+    pub mshr_stalls: Vec<u64>,
+    pub bytes_read: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct UnitDramLogs {
+    pub bytes_read: Vec<u64>,
+    pub loads: Vec<u64>,
+    pub stores: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct UnitRtCoreLogs {
+    pub rays: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -132,6 +176,8 @@ pub struct TpLog {
     pub issued: Vec<u64>,
     pub resource_stalls: Vec<u64>,
     pub data_stalls: Vec<u64>,
+    /// Instructions issued per TP, TM-major: `tm * num_tps + tp`.
+    pub issued_per_tp: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

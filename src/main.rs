@@ -1,7 +1,10 @@
 mod app;
+mod heatmap;
 mod model;
 mod net;
 mod protocol;
+mod units;
+mod units_view;
 
 use std::path::PathBuf;
 use std::sync::mpsc;

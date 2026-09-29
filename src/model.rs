@@ -3,6 +3,7 @@
 use egui_plot::PlotPoint;
 
 use crate::protocol::{CacheConfig, CacheLog, Done, Hello, Stats};
+use crate::units::UnitHistory;
 
 pub const CACHE_LEVELS: [&str; 3] = ["L1d$", "L2$", "L3$"];
 
@@ -47,6 +48,7 @@ pub struct Run {
     pub resource_stalls: Vec<u64>,
     pub data_stalls: Vec<u64>,
     pub totals: Totals,
+    pub units: UnitHistory,
 }
 
 #[derive(Default)]
@@ -65,7 +67,7 @@ impl Run {
         self.hello.framebuffer_width as u64 * self.hello.framebuffer_height as u64
     }
 
-    pub fn ingest(&mut self, stats: Stats) {
+    pub fn ingest(&mut self, mut stats: Stats) {
         let hello = &self.hello;
         let x = stats.cycle as f64;
         let cycles = stats.cycles.max(1) as f64;
@@ -101,6 +103,12 @@ impl Run {
         add_into(&mut self.data_stalls, &stats.tp.data_stalls);
         self.totals.dram_bytes_read += stats.dram.bytes_read;
         self.totals.rays += stats.rtc.rays;
+
+        if !stats.units.is_empty() {
+            let logs = std::mem::take(&mut stats.units);
+            let tp_issued = std::mem::take(&mut stats.tp.issued_per_tp);
+            self.units.push(stats.cycle, stats.cycles, logs, &tp_issued);
+        }
 
         self.intervals += 1;
         self.last = Some(stats);

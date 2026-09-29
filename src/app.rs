@@ -6,6 +6,7 @@ use egui_plot::{Legend, Line, Plot, PlotPoints};
 use crate::model::{CACHE_LEVELS, Run, Series};
 use crate::net::Event;
 use crate::protocol::{Frame, Message};
+use crate::units_view::UnitsView;
 
 enum Status {
     Starting,
@@ -27,11 +28,28 @@ pub struct ArchesApp {
     run: Option<Run>,
     frame: Option<FrameView>,
     messages: Vec<String>,
+    tab: Tab,
+    units_view: UnitsView,
+}
+
+#[derive(PartialEq)]
+enum Tab {
+    Charts,
+    Units,
 }
 
 impl ArchesApp {
     pub fn new(rx: Receiver<Event>) -> Self {
-        Self { rx, status: Status::Starting, listen_addr: None, run: None, frame: None, messages: Vec::new() }
+        Self {
+            rx,
+            status: Status::Starting,
+            listen_addr: None,
+            run: None,
+            frame: None,
+            messages: Vec::new(),
+            tab: Tab::Charts,
+            units_view: UnitsView::default(),
+        }
     }
 
     fn note(&mut self, message: String) {
@@ -76,6 +94,7 @@ impl ArchesApp {
         match message {
             Message::Hello(hello) => {
                 self.run = Some(Run::new(*hello));
+                self.units_view = UnitsView::default();
                 self.frame = None;
             }
             Message::Stats(stats) => match &mut self.run {
@@ -249,12 +268,27 @@ impl ArchesApp {
         });
     }
 
-    fn charts(&self, ui: &mut Ui) {
+    fn central(&mut self, ui: &mut Ui) {
         let Some(run) = &self.run else {
             ui.centered_and_justified(|ui| ui.label("Waiting for a simulation…"));
             return;
         };
 
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.tab, Tab::Charts, "Charts");
+            ui.selectable_value(&mut self.tab, Tab::Units, "Units");
+        });
+        ui.separator();
+
+        match self.tab {
+            Tab::Charts => Self::charts(ui, run),
+            Tab::Units => {
+                egui::ScrollArea::vertical().show(ui, |ui| self.units_view.show(ui, run));
+            }
+        }
+    }
+
+    fn charts(ui: &mut Ui, run: &Run) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.columns(2, |cols| {
                 chart(
@@ -296,7 +330,7 @@ impl eframe::App for ArchesApp {
         egui::Panel::left("frame").resizable(true).default_size(440.0).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui));
         });
-        egui::CentralPanel::default().show(ui, |ui| self.charts(ui));
+        egui::CentralPanel::default().show(ui, |ui| self.central(ui));
     }
 }
 
@@ -366,7 +400,7 @@ fn row(ui: &mut Ui, label: &str, value: String) {
 }
 
 /// Formats with an SI suffix: 1234567 -> "1.23M".
-fn si(value: f64) -> String {
+pub fn si(value: f64) -> String {
     let abs = value.abs();
     let (scaled, suffix) = if abs >= 1e12 {
         (value / 1e12, "T")

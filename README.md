@@ -27,7 +27,7 @@ Each message is `[u32 length][u8 type][payload]`, all little-endian, where `leng
 | Type | Name  | Payload |
 |------|-------|---------|
 | 1    | HELLO | JSON: clocks, unit counts, cache configs, peak bandwidths, instruction type names |
-| 2    | STATS | JSON: raw counters for one logging interval (DRAM, L3/L2/L1d, texture, RT core, per-instruction-type issue and stall counts) |
+| 2    | STATS | JSON: raw counters for one logging interval (DRAM, L3/L2/L1d, texture, RT core, per-instruction-type issue and stall counts), plus per-unit counters under `units` and `tp.issued_per_tp` for the Units heatmaps |
 | 3    | FRAME | `u64 cycle, u32 width, u32 height`, then RGBA8 pixels, bottom row first |
 | 4    | DONE  | JSON: final cycles, frame time, power, energy, rays |
 
