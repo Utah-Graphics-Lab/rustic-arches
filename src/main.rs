@@ -11,7 +11,7 @@ use anyhow::{Context as _, bail};
 use eframe::egui;
 
 const USAGE: &str = "\
-RusticArches: live visualizer for the Arches simulator
+Rustic Arches: live visualizer for the Arches simulator
 
 USAGE:
     RusticArches [OPTIONS]
@@ -61,7 +61,7 @@ fn main() -> anyhow::Result<()> {
     let args = parse_args()?;
 
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("RusticArches").with_inner_size([1600.0, 1000.0]),
+        viewport: egui::ViewportBuilder::default().with_title("Rustic Arches").with_inner_size([1600.0, 1000.0]),
         ..Default::default()
     };
 

@@ -31,5 +31,17 @@ Each message is `[u32 length][u8 type][payload]`, all little-endian, where `leng
 | 3    | FRAME | `u64 cycle, u32 width, u32 height`, then RGBA8 pixels, bottom row first |
 | 4    | DONE  | JSON: final cycles, frame time, power, energy, rays |
 
+## Verifying the stream
+
+`tools/verify_stream.py` cross-checks a recording against Arches' own console output from the same run:
+
+```sh
+RusticArches --record run.arches
+arches-v2 --print-intervals=1 --logging-interval=500 > run.log   # then copy out.png
+python tools/verify_stream.py run.arches run.log out.png
+```
+
+It checks that every per-interval rate matches the console report, that the streamed intervals sum to the end-of-run totals, and that the final frame matches `out.png` pixel for pixel. Re-run it after changing what Arches streams.
+
 Arches sends raw counters and RusticArches derives the rates (see `src/model.rs`), so adding a chart doesn't need a simulator rebuild.
 The Arches side is in `src/arches-v2/util/live-stream.*` and `run_sim_trax` in `src/arches-v2/main.cpp`.
