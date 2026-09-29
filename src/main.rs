@@ -1,0 +1,83 @@
+mod app;
+mod model;
+mod net;
+mod protocol;
+
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use anyhow::{Context as _, bail};
+use eframe::egui;
+
+const USAGE: &str = "\
+RusticArches: live visualizer for the Arches simulator
+
+USAGE:
+    RusticArches [OPTIONS]
+
+OPTIONS:
+    --listen <ADDR>          Address Arches connects to [default: 127.0.0.1:7878]
+    --record <FILE>          Save each incoming stream to FILE (FILE.2, FILE.3, ... for later runs)
+    --replay <FILE>          Play back a recorded stream instead of listening
+    --replay-interval <MS>   Delay between replayed logging intervals [default: 20]
+    -h, --help               Print this help
+";
+
+struct Args {
+    listen: String,
+    record: Option<PathBuf>,
+    replay: Option<PathBuf>,
+    replay_interval: Duration,
+}
+
+fn parse_args() -> anyhow::Result<Args> {
+    let mut args = Args {
+        listen: "127.0.0.1:7878".to_owned(),
+        record: None,
+        replay: None,
+        replay_interval: Duration::from_millis(20),
+    };
+
+    let mut iter = std::env::args().skip(1);
+    while let Some(arg) = iter.next() {
+        let mut value = || iter.next().with_context(|| format!("{arg} needs a value"));
+        match arg.as_str() {
+            "--listen" => args.listen = value()?,
+            "--record" => args.record = Some(value()?.into()),
+            "--replay" => args.replay = Some(value()?.into()),
+            "--replay-interval" => args.replay_interval = Duration::from_millis(value()?.parse()?),
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                std::process::exit(0);
+            }
+            _ => bail!("unknown argument {arg}\n\n{USAGE}"),
+        }
+    }
+    Ok(args)
+}
+
+fn main() -> anyhow::Result<()> {
+    let args = parse_args()?;
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_title("RusticArches").with_inner_size([1600.0, 1000.0]),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "RusticArches",
+        options,
+        Box::new(move |cc| {
+            let (tx, rx) = mpsc::channel();
+            let ctx = cc.egui_ctx.clone();
+            let wake = Box::new(move || ctx.request_repaint());
+            match args.replay {
+                Some(path) => net::spawn_replay(path, args.replay_interval, tx, wake),
+                None => net::spawn_listener(args.listen, args.record, tx, wake),
+            }
+            Ok(Box::new(app::ArchesApp::new(rx)))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))
+}
