@@ -1,9 +1,10 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use eframe::egui::{self, Color32, ColorImage, Key, KeyboardShortcut, Modifiers, RichText, TextureHandle, TextureOptions, Ui};
-use egui_plot::{Legend, Line, Plot, PlotPoints};
+use egui_plot::{Legend, Line, Plot, PlotPoints, VLine};
 
 use crate::model::{CACHE_LEVELS, Run, Series};
 use crate::net::{self, Event, Feed, Tagged};
@@ -38,9 +39,34 @@ impl Source {
     }
 }
 
-struct FrameView {
-    texture: TextureHandle,
-    cycle: u64,
+/// Every framebuffer snapshot of the run, so the scrubber can go back to earlier ones.
+#[derive(Default)]
+struct Frames {
+    /// `(cycle, image)`, oldest first.
+    history: Vec<(u64, Arc<ColorImage>)>,
+    texture: Option<TextureHandle>,
+    /// Index into `history` of the image in `texture`.
+    shown: Option<usize>,
+}
+
+impl Frames {
+    /// Shows the latest snapshot taken at or before `cycle`, or the latest one if `None`.
+    fn show_at(&mut self, ctx: &egui::Context, cycle: Option<u64>) {
+        let wanted = match cycle {
+            Some(cycle) => self.history.partition_point(|f| f.0 <= cycle).checked_sub(1),
+            None => self.history.len().checked_sub(1),
+        };
+        if wanted == self.shown {
+            return;
+        }
+        self.shown = wanted;
+        let Some(i) = wanted else { return };
+        let image = self.history[i].1.clone();
+        match &mut self.texture {
+            Some(texture) => texture.set(image, TextureOptions::NEAREST),
+            None => self.texture = Some(ctx.load_texture("framebuffer", image, TextureOptions::NEAREST)),
+        }
+    }
 }
 
 pub struct ArchesApp {
@@ -50,7 +76,7 @@ pub struct ArchesApp {
     listen_addr: Option<String>,
     source: Option<Source>,
     run: Option<Run>,
-    frame: Option<FrameView>,
+    frames: Frames,
     messages: Vec<String>,
     /// Result of the last save, shown in the status bar.
     save_note: Option<(bool, String)>,
@@ -78,7 +104,7 @@ impl ArchesApp {
             listen_addr: None,
             source: None,
             run: None,
-            frame: None,
+            frames: Frames::default(),
             messages: Vec::new(),
             save_note: None,
             animate_replays: false,
@@ -148,7 +174,7 @@ impl ArchesApp {
         }
     }
 
-    fn handle_events(&mut self, ctx: &egui::Context) {
+    fn handle_events(&mut self) {
         while let Ok(Tagged { source, event }) = self.rx.try_recv() {
             let active = self.source.as_ref().map(Source::id) == Some(source);
             match event {
@@ -190,24 +216,24 @@ impl ArchesApp {
                     self.note(text.clone());
                     self.status = Status::Disconnected(text);
                 }
-                Event::Message(message) => self.handle_message(ctx, message),
+                Event::Message(message) => self.handle_message(message),
             }
         }
     }
 
-    fn handle_message(&mut self, ctx: &egui::Context, message: Message) {
+    fn handle_message(&mut self, message: Message) {
         match message {
             Message::Hello(hello) => {
                 self.run = Some(Run::new(*hello));
                 self.units_view = UnitsView::default();
                 self.selection = Selection::default();
-                self.frame = None;
+                self.frames = Frames::default();
             }
             Message::Stats(stats) => match &mut self.run {
                 Some(run) => run.ingest(*stats),
                 None => self.note("STATS before HELLO, ignored".to_owned()),
             },
-            Message::Frame(frame) => self.show_frame(ctx, frame),
+            Message::Frame(frame) => self.add_frame(frame),
             Message::Done(done) => {
                 if let Some(run) = &mut self.run {
                     run.done = Some(done);
@@ -216,7 +242,7 @@ impl ArchesApp {
         }
     }
 
-    fn show_frame(&mut self, ctx: &egui::Context, frame: Frame) {
+    fn add_frame(&mut self, frame: Frame) {
         let (width, height) = (frame.width as usize, frame.height as usize);
         let row_bytes = width * 4;
         // Arches stores rows bottom-up; the kernel does not always write alpha.
@@ -225,20 +251,20 @@ impl ArchesApp {
             rgba.extend(row.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [r, g, b, 255]));
         }
         let image = ColorImage::from_rgba_unmultiplied([width, height], &rgba);
-
-        match &mut self.frame {
-            Some(view) => {
-                view.texture.set(image, TextureOptions::NEAREST);
-                view.cycle = frame.cycle;
-            }
-            None => {
-                let texture = ctx.load_texture("framebuffer", image, TextureOptions::NEAREST);
-                self.frame = Some(FrameView { texture, cycle: frame.cycle });
-            }
-        }
+        self.frames.history.push((frame.cycle, Arc::new(image)));
     }
 
-    fn top_bar(&self, ui: &mut Ui) {
+    /// End cycle of the interval picked with the scrubber, or `None` when following the latest data.
+    fn selected_cycle(&self) -> Option<u64> {
+        let run = self.run.as_ref()?;
+        let selection = &self.selection;
+        if selection.follow || selection.whole_run {
+            return None;
+        }
+        run.units.intervals.get(selection.selected).map(|i| i.cycle)
+    }
+
+    fn top_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             let (color, text) = match &self.status {
                 Status::Starting => (Color32::GRAY, "starting".to_owned()),
@@ -280,19 +306,23 @@ impl ArchesApp {
         });
 
         if let Some(run) = &self.run {
-            let label = if run.done.is_some() { "done".to_owned() } else { "threads launched".to_owned() };
-            ui.add(egui::ProgressBar::new(run.launch_progress()).show_percentage().text(label));
+            progress_scrubber(ui, run, &mut self.selection);
         }
     }
 
     fn side_panel(&self, ui: &mut Ui) {
         ui.heading("Framebuffer");
-        match &self.frame {
-            Some(view) => {
-                ui.add(egui::Image::new(&view.texture).shrink_to_fit());
-                ui.label(format!("snapshot at cycle {}", si(view.cycle as f64)));
+        let frames = &self.frames;
+        match (&frames.texture, frames.shown) {
+            (Some(texture), Some(i)) => {
+                ui.add(egui::Image::new(texture).shrink_to_fit());
+                let latest = if i + 1 == frames.history.len() { "" } else { " (scrubbed back)" };
+                ui.label(format!("snapshot at cycle {}{latest}", si(frames.history[i].0 as f64)));
             }
-            None => {
+            _ if !frames.history.is_empty() => {
+                ui.label("no frame yet at the selected cycle");
+            }
+            _ => {
                 ui.label("no frame yet (every live-frame-interval logging intervals)");
             }
         }
@@ -405,7 +435,14 @@ impl ArchesApp {
         ui.separator();
 
         match self.tab {
-            Tab::Charts => Self::charts(ui, run),
+            Tab::Charts => {
+                self.selection.update(run.units.intervals.len());
+                let marker = match run.units.intervals.get(self.selection.selected) {
+                    Some(interval) if !self.selection.whole_run => Some(interval.cycle as f64),
+                    _ => None,
+                };
+                Self::charts(ui, run, marker);
+            }
             Tab::Units => {
                 egui::ScrollArea::vertical().show(ui, |ui| self.units_view.show(ui, run, &mut self.selection));
             }
@@ -413,27 +450,29 @@ impl ArchesApp {
         }
     }
 
-    fn charts(ui: &mut Ui, run: &Run) {
+    /// `marker`: cycle of the selected interval, drawn as a vertical line.
+    fn charts(ui: &mut Ui, run: &Run, marker: Option<f64>) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.columns(2, |cols| {
                 chart(
                     &mut cols[0],
+                    marker,
                     "Bandwidth utilization",
                     "% of peak",
                     &[("DRAM", &run.bandwidth_util[0]), ("L3$", &run.bandwidth_util[1]), ("L2$", &run.bandwidth_util[2]), ("L1d$", &run.bandwidth_util[3])],
                 );
-                chart(&mut cols[1], "DRAM read bandwidth", "GB/s", &[("DRAM", &run.dram_gbps)]);
+                chart(&mut cols[1], marker, "DRAM read bandwidth", "GB/s", &[("DRAM", &run.dram_gbps)]);
 
-                chart(&mut cols[0], "Hit rate", "%", &levels(&run.hit_rate));
-                chart(&mut cols[1], "Half-miss rate", "%", &levels(&run.half_miss_rate));
+                chart(&mut cols[0], marker, "Hit rate", "%", &levels(&run.hit_rate));
+                chart(&mut cols[1], marker, "Half-miss rate", "%", &levels(&run.half_miss_rate));
 
-                chart(&mut cols[0], "MSHR stalls", "% of bank-cycles", &levels(&run.mshr_stall_rate));
-                chart(&mut cols[1], "Instructions per cycle (chip)", "IPC", &[("IPC", &run.ipc)]);
+                chart(&mut cols[0], marker, "MSHR stalls", "% of bank-cycles", &levels(&run.mshr_stall_rate));
+                chart(&mut cols[1], marker, "Instructions per cycle (chip)", "IPC", &[("IPC", &run.ipc)]);
 
                 if run.hello.has_rt_core != 0 {
-                    chart(&mut cols[0], "Ray throughput", "MRays/s", &[("RT core", &run.mrays_per_s)]);
+                    chart(&mut cols[0], marker, "Ray throughput", "MRays/s", &[("RT core", &run.mrays_per_s)]);
                 }
-                chart(&mut cols[1], "Simulation speed", "kHz", &[("rate", &run.sim_rate_khz)]);
+                chart(&mut cols[1], marker, "Simulation speed", "kHz", &[("rate", &run.sim_rate_khz)]);
             });
 
             ui.add_space(8.0);
@@ -445,7 +484,7 @@ impl ArchesApp {
 impl eframe::App for ArchesApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.handle_events(&ctx);
+        self.handle_events();
 
         let can_save = self.source.is_some() && self.run.is_some();
         let mut open = ctx.input_mut(|i| i.consume_shortcut(&OPEN));
@@ -471,6 +510,9 @@ impl eframe::App for ArchesApp {
             self.top_bar(ui);
             ui.add_space(4.0);
         });
+
+        // after the top bar, whose scrubber may have changed the selection
+        self.frames.show_at(&ctx, self.selected_cycle());
 
         // native dialogs block, so run them after the menu has closed
         if open {
@@ -514,7 +556,67 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn chart(ui: &mut Ui, title: &str, unit: &str, lines: &[(&str, &Series)]) {
+/// Threads-launched progress bar spanning the run so far in cycles, doubling as a
+/// scrubber: click or drag to pick the interval the Units, Architecture and Charts tabs show.
+fn progress_scrubber(ui: &mut Ui, run: &Run, selection: &mut Selection) {
+    let intervals = &run.units.intervals;
+    let n = intervals.len();
+    selection.update(n);
+
+    let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+    let sense = if n > 0 { egui::Sense::click_and_drag() } else { egui::Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let end = run.cycle().max(1) as f64;
+    let to_x = |cycle: f64| rect.left() + rect.width() * (cycle / end).clamp(0.0, 1.0) as f32;
+    let to_cycle = |x: f32| ((x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64 * end;
+
+    if n > 0 {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let cycle = to_cycle(pos.x);
+            // the interval covering `cycle` is the first one ending at or after it
+            selection.selected = intervals.partition_point(|i| (i.cycle as f64) < cycle).min(n - 1);
+            selection.follow = selection.selected == n - 1;
+            selection.whole_run = false;
+        }
+    }
+
+    let painter = ui.painter_at(rect);
+    let visuals = ui.visuals();
+    painter.rect_filled(rect, visuals.widgets.inactive.corner_radius, visuals.extreme_bg_color);
+
+    // drawn like an ordinary progress bar, although x is cycles rather than % launched
+    let filled = egui::Rect::from_x_y_ranges(rect.left()..=rect.left() + rect.width() * run.launch_progress(), rect.y_range());
+    painter.rect_filled(filled, visuals.widgets.inactive.corner_radius, visuals.selection.bg_fill);
+
+    let selected = intervals.get(selection.selected).filter(|_| !selection.whole_run);
+    if let Some(interval) = selected {
+        let color = visuals.strong_text_color();
+        let x1 = to_x(interval.cycle as f64);
+        let x0 = to_x(interval.cycle.saturating_sub(interval.cycles) as f64).min(x1 - 2.0);
+        painter.rect_filled(egui::Rect::from_x_y_ranges(x0..=x1, rect.y_range()), 0.0, color.gamma_multiply(0.3));
+        painter.vline(x1, rect.y_range(), egui::Stroke::new(1.5, color));
+        let top = rect.top();
+        painter.add(egui::Shape::convex_polygon(vec![egui::pos2(x1 - 5.0, top), egui::pos2(x1 + 5.0, top), egui::pos2(x1, top + 6.0)], color, egui::Stroke::NONE));
+    }
+
+    let mut text = match run.done {
+        Some(_) => "done".to_owned(),
+        None => format!("{:.0}% threads launched", run.launch_progress() * 100.0),
+    };
+    if selection.whole_run {
+        text += " · viewing the whole run";
+    } else if let Some(interval) = selected.filter(|_| !selection.follow) {
+        text += &format!(" · viewing cycles {}–{}", si((interval.cycle - interval.cycles) as f64), si(interval.cycle as f64));
+    }
+    painter.text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::TextStyle::Button.resolve(ui.style()), visuals.text_color());
+
+    if let Some(pos) = response.hover_pos() {
+        let hint = if n > 0 { " · click or drag to view this interval" } else { "" };
+        response.on_hover_text_at_pointer(format!("cycle {}{hint}", si(to_cycle(pos.x))));
+    }
+}
+
+fn chart(ui: &mut Ui, marker: Option<f64>, title: &str, unit: &str, lines: &[(&str, &Series)]) {
     ui.label(RichText::new(title).strong());
     Plot::new(title)
         .height(200.0)
@@ -530,6 +632,9 @@ fn chart(ui: &mut Ui, title: &str, unit: &str, lines: &[(&str, &Series)]) {
         .show(ui, |plot| {
             for &(name, series) in lines {
                 plot.line(Line::new(name, PlotPoints::Borrowed(&series.0)).color(series_color(name)));
+            }
+            if let Some(cycle) = marker {
+                plot.vline(VLine::new("selected interval", cycle).color(Color32::GRAY));
             }
         });
     ui.add_space(8.0);
