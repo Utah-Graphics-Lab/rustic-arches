@@ -34,11 +34,44 @@ pub struct Hello {
     pub has_rt_core: u32,
     /// How many TMs (and so L1d caches) share one L2.
     pub tms_per_l2: u32,
+    /// The simulated architecture, as recorded where Arches constructs its units.
+    pub topology: Topology,
     pub dram: DramConfig,
     pub l3: CacheConfig,
     pub l2: CacheConfig,
     pub l1d: CacheConfig,
     pub instr_types: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Topology {
+    pub groups: Vec<UnitGroup>,
+    pub links: Vec<Link>,
+}
+
+/// `count` identical units. With a `parent`, they are split evenly among the parent's units.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct UnitGroup {
+    pub id: String,
+    pub label: String,
+    pub count: u32,
+    pub parent: String,
+    /// Key of this group's per-unit counters in STATS (`l1d`, `tp`, ...), or empty.
+    pub stats: String,
+    pub props: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Link {
+    pub from: String,
+    pub to: String,
+    /// `one`, `group`, `all` or `local`; see `Topology::link` in Arches' live-stream.hpp.
+    pub map: String,
+    /// Per-unit counters whose `bytes_read` measure the data crossing this link, or empty.
+    pub traffic: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

@@ -210,6 +210,42 @@ impl Metric {
     }
 }
 
+/// Color scale for a metric: its fixed range, or 0 to the largest value seen in the run.
+pub fn range(metric: Metric, history: &UnitHistory, hello: &Hello) -> (f32, f32) {
+    metric.fixed_range().unwrap_or_else(|| {
+        let max = (0..history.intervals.len())
+            .filter_map(|i| history.sample(i))
+            .flat_map(|s| metric.row_values(&s, hello))
+            .flatten()
+            .fold(0.0f32, f32::max);
+        (0.0, if max > 0.0 { max } else { 1.0 })
+    })
+}
+
+/// Layout kind of a topology group's per-unit counters (`UnitGroup::stats`).
+pub fn kind_for_stats(stats: &str) -> Option<Kind> {
+    match stats {
+        "tp" => Some(Kind::Tp),
+        "l1d" | "rtc" => Some(Kind::Tm),
+        "l2" => Some(Kind::L2),
+        "l3" | "dram" => Some(Kind::Partition),
+        _ => None,
+    }
+}
+
+/// Bandwidth used across a link whose traffic is measured by the `traffic` counters,
+/// as a fraction of that level's peak. `None` if unknown.
+pub fn link_utilization(traffic: &str, s: &Sample, hello: &Hello) -> Option<f32> {
+    let (bytes, peak): (u64, f64) = match traffic {
+        "l1d" => (s.logs.l1d.bytes_read.iter().sum(), hello.l1d.peak_bytes_per_cycle),
+        "l2" => (s.logs.l2.bytes_read.iter().sum(), hello.l2.peak_bytes_per_cycle),
+        "l3" => (s.logs.l3.bytes_read.iter().sum(), hello.l3.peak_bytes_per_cycle),
+        "dram" => (s.logs.dram.bytes_read.iter().sum(), hello.dram.peak_bytes_per_cycle),
+        _ => return None,
+    };
+    (peak > 0.0).then(|| (bytes as f64 / s.cycles.max(1) as f64 / peak) as f32)
+}
+
 /// Snapshot grid dimensions `(rows, cols)` for a kind of unit.
 pub fn grid(kind: Kind, hello: &Hello, units: usize) -> (usize, usize) {
     match kind {

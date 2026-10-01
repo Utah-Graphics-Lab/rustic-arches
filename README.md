@@ -17,6 +17,14 @@ Recordings can also be handled from the window:
 - **File ▸ Save run as…** (Ctrl/Cmd+S) saves the run on screen. Every live run is recorded to a temporary file as it arrives; saving moves it to the chosen file, and a run that is still going keeps recording there. An unsaved live run is discarded when the next run starts or the window closes.
 - The window keeps listening while a file is open; a new Arches run takes over the view when it connects.
 
+## Views
+
+- **Charts**: chip-wide rates over time (bandwidth, hit rates, stalls, IPC, rays).
+- **Units**: per-unit heatmaps for one metric, as a chip snapshot and over time.
+- **Architecture**: a block diagram of the simulated chip. Arches describes its own topology (`Topology` in `util/live-stream.hpp`), recording each group of units where `run_sim_trax` builds it, so the diagram follows architecture changes without touching the visualizer. Blocks can be colored per unit by activity, hit rate or MSHR stalls, and link width shows bandwidth used. Hover a block for its configuration.
+
+`--tab charts|units|architecture` picks the tab to open at startup.
+
 Then run Arches from the `live-stream` branch. It connects automatically, and if the visualizer isn't running it continues without it.
 
 | Arches param            | Default     | Meaning                                                     |

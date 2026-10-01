@@ -8,7 +8,8 @@ use egui_plot::{Legend, Line, Plot, PlotPoints};
 use crate::model::{CACHE_LEVELS, Run, Series};
 use crate::net::{self, Event, Feed, Tagged};
 use crate::protocol::{Frame, Message};
-use crate::units_view::UnitsView;
+use crate::diagram::DiagramView;
+use crate::units_view::{Selection, UnitsView};
 
 const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
 const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
@@ -56,16 +57,20 @@ pub struct ArchesApp {
     animate_replays: bool,
     tab: Tab,
     units_view: UnitsView,
+    diagram_view: DiagramView,
+    /// Interval shown by the Units and Architecture tabs.
+    selection: Selection,
 }
 
 #[derive(PartialEq)]
-enum Tab {
+pub enum Tab {
     Charts,
     Units,
+    Architecture,
 }
 
 impl ArchesApp {
-    pub fn new(rx: Receiver<Tagged>, feed: Feed) -> Self {
+    pub fn new(rx: Receiver<Tagged>, feed: Feed, tab: Tab) -> Self {
         Self {
             rx,
             feed,
@@ -77,8 +82,10 @@ impl ArchesApp {
             messages: Vec::new(),
             save_note: None,
             animate_replays: false,
-            tab: Tab::Charts,
+            tab,
             units_view: UnitsView::default(),
+            diagram_view: DiagramView::default(),
+            selection: Selection::default(),
         }
     }
 
@@ -193,6 +200,7 @@ impl ArchesApp {
             Message::Hello(hello) => {
                 self.run = Some(Run::new(*hello));
                 self.units_view = UnitsView::default();
+                self.selection = Selection::default();
                 self.frame = None;
             }
             Message::Stats(stats) => match &mut self.run {
@@ -392,14 +400,16 @@ impl ArchesApp {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tab, Tab::Charts, "Charts");
             ui.selectable_value(&mut self.tab, Tab::Units, "Units");
+            ui.selectable_value(&mut self.tab, Tab::Architecture, "Architecture");
         });
         ui.separator();
 
         match self.tab {
             Tab::Charts => Self::charts(ui, run),
             Tab::Units => {
-                egui::ScrollArea::vertical().show(ui, |ui| self.units_view.show(ui, run));
+                egui::ScrollArea::vertical().show(ui, |ui| self.units_view.show(ui, run, &mut self.selection));
             }
+            Tab::Architecture => self.diagram_view.show(ui, run, &mut self.selection),
         }
     }
 
@@ -514,7 +524,9 @@ fn chart(ui: &mut Ui, title: &str, unit: &str, lines: &[(&str, &Series)]) {
         .include_y(0.0)
         .allow_scroll(false)
         .y_axis_label(unit)
-        .x_axis_formatter(|mark, _| si(mark.value))
+        // cycle labels like "80k" are short; egui_plot's default 60 px minimum spacing
+        // hid them whenever the 10k ticks landed just under it
+        .custom_x_axes(vec![egui_plot::AxisHints::new_x().formatter(|mark, _| si(mark.value)).label_spacing(32.0..=48.0)])
         .show(ui, |plot| {
             for &(name, series) in lines {
                 plot.line(Line::new(name, PlotPoints::Borrowed(&series.0)).color(series_color(name)));
