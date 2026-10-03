@@ -21,7 +21,7 @@ Recordings can also be handled from the window:
 
 - **Charts**: chip-wide rates over time (bandwidth, hit rates, stalls, IPC, rays).
 - **Units**: per-unit heatmaps for one metric, as a chip snapshot and over time.
-- **Architecture**: a block diagram of the simulated chip. Arches describes its own topology (`Topology` in `util/live-stream.hpp`), recording each group of units where `run_sim_trax` builds it, so the diagram follows architecture changes without touching the visualizer. Blocks can be colored per unit by activity, hit rate or MSHR stalls, and link width shows bandwidth used. Hover a block for its configuration.
+- **Architecture**: a block diagram of the simulated chip. Arches describes its own topology (`Topology` in `util/live-stream.hpp`), recording each group of units where `run_sim_trax` builds it, so the diagram follows architecture changes without touching the visualizer. Groups that contain other units, such as the TM, are drawn once per unit, with that unit's own share of the units inside it grouped as heatmaps and colored swatches. Blocks can be colored per unit by activity, hit rate or MSHR stalls, and link width shows bandwidth used. Hover a block for its configuration.
 
 `--tab charts|units|architecture` picks the tab to open at startup.
 
