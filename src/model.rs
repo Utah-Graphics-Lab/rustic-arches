@@ -3,7 +3,7 @@
 use egui_plot::PlotPoint;
 
 use crate::protocol::{CacheConfig, CacheLog, Done, Hello, Stats};
-use crate::units::UnitHistory;
+use crate::units::{ChipLog, UnitHistory};
 
 pub const CACHE_LEVELS: [&str; 3] = ["L1d$", "L2$", "L3$"];
 
@@ -107,7 +107,8 @@ impl Run {
         if !stats.units.is_empty() {
             let logs = std::mem::take(&mut stats.units);
             let tp_issued = std::mem::take(&mut stats.tp.issued_per_tp);
-            self.units.push(stats.cycle, stats.cycles, logs, &tp_issued);
+            let chip = ChipLog { issued: stats.tp.issued.clone(), texture_loads: stats.tu.loads, dram_bytes_written: stats.dram.bytes_written };
+            self.units.push(stats.cycle, stats.cycles, logs, &tp_issued, chip);
         }
 
         self.intervals += 1;
@@ -145,7 +146,8 @@ impl Run {
     }
 }
 
-fn banks(config: &CacheConfig) -> f64 {
+/// Banks across all units of a cache level.
+pub fn banks(config: &CacheConfig) -> f64 {
     (config.units.max(1) * config.slices.max(1) * config.banks.max(1)) as f64
 }
 

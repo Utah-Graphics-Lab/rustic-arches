@@ -1,6 +1,7 @@
 mod app;
 mod diagram;
 mod heatmap;
+mod memory_chart;
 mod model;
 mod net;
 mod protocol;
@@ -25,7 +26,7 @@ OPTIONS:
     --record <FILE>          Save each incoming stream to FILE (FILE.2, FILE.3, ... for later runs)
     --replay <FILE>          Open a recorded stream at startup
     --replay-interval <MS>   Delay between replayed logging intervals [default: 20]
-    --tab <TAB>              Tab to open: charts, units or architecture [default: charts]
+    --tab <TAB>              Tab to open: charts, units, architecture or summary [default: charts]
     -h, --help               Print this help
 
 Recordings can also be opened and saved from the File menu, or opened by dropping them on the window.
@@ -61,7 +62,8 @@ fn parse_args() -> anyhow::Result<Args> {
                     "charts" => app::Tab::Charts,
                     "units" => app::Tab::Units,
                     "architecture" => app::Tab::Architecture,
-                    other => bail!("unknown tab {other}; expected charts, units or architecture"),
+                    "summary" => app::Tab::Summary,
+                    other => bail!("unknown tab {other}; expected charts, units, architecture or summary"),
                 }
             }
             "-h" | "--help" => {

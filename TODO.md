@@ -7,6 +7,8 @@
 - [ ] Click a chart to select: clicking a point in a Charts plot moves the scrubber there
 
 ## Summary and analysis
+- [x] Memory chart for the run summary, laid out and colored like Nsight Compute's ([reference](docs/memory-chart-example.png))
+- [ ] Memory chart: per-source L1d$ requests (Arches only counts L1d$ accesses in total, so only texture requests are labeled) and write traffic between the caches
 - [ ] Summary panel follows the selection: hit rates, IPC and DRAM bandwidth for the selected interval or range, next to the run totals
 - [ ] Compare two runs: load a second recording and overlay its charts, or show a difference heatmap
 - [ ] Bottleneck hints: rules that flag the likely limiter for an interval (e.g. high L2 MSHR stalls while DRAM is under peak)

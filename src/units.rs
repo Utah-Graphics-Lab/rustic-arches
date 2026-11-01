@@ -10,6 +10,16 @@ pub struct UnitInterval {
     /// Instructions issued per TP. Stored narrow because this is the bulk of the history
     /// (one entry per TP per interval); a TP cannot issue more than `cycles` instructions.
     pub tp_issued: Vec<u32>,
+    pub chip: ChipLog,
+}
+
+/// Counters Arches only reports summed over the chip, kept per interval for the memory chart.
+#[derive(Default, Debug)]
+pub struct ChipLog {
+    /// Instructions issued per type, indexed like `Hello::instr_types`.
+    pub issued: Vec<u64>,
+    pub texture_loads: u64,
+    pub dram_bytes_written: u64,
 }
 
 /// Counters for the whole run so far, per unit.
@@ -18,6 +28,7 @@ pub struct UnitTotals {
     pub cycles: u64,
     pub logs: UnitLogs,
     pub tp_issued: Vec<u64>,
+    pub chip: ChipLog,
 }
 
 #[derive(Default)]
@@ -27,7 +38,7 @@ pub struct UnitHistory {
 }
 
 impl UnitHistory {
-    pub fn push(&mut self, cycle: u64, cycles: u64, logs: UnitLogs, tp_issued: &[u64]) {
+    pub fn push(&mut self, cycle: u64, cycles: u64, logs: UnitLogs, tp_issued: &[u64], chip: ChipLog) {
         let totals = &mut self.totals;
         totals.cycles += cycles;
         for (total, delta) in [(&mut totals.logs.l1d, &logs.l1d), (&mut totals.logs.l2, &logs.l2), (&mut totals.logs.l3, &logs.l3)] {
@@ -38,17 +49,20 @@ impl UnitHistory {
         add(&mut totals.logs.dram.stores, &logs.dram.stores);
         add(&mut totals.logs.rtc.rays, &logs.rtc.rays);
         add(&mut totals.tp_issued, tp_issued);
+        add(&mut totals.chip.issued, &chip.issued);
+        totals.chip.texture_loads += chip.texture_loads;
+        totals.chip.dram_bytes_written += chip.dram_bytes_written;
 
         let tp_issued = tp_issued.iter().map(|&v| v.min(u32::MAX as u64) as u32).collect();
-        self.intervals.push(UnitInterval { cycle, cycles, logs, tp_issued });
+        self.intervals.push(UnitInterval { cycle, cycles, logs, tp_issued, chip });
     }
 
     pub fn sample(&self, index: usize) -> Option<Sample<'_>> {
-        self.intervals.get(index).map(|i| Sample { cycles: i.cycles, logs: &i.logs, tp: Tp::Narrow(&i.tp_issued) })
+        self.intervals.get(index).map(|i| Sample { cycles: i.cycles, logs: &i.logs, tp: Tp::Narrow(&i.tp_issued), chip: &i.chip })
     }
 
     pub fn whole_run(&self) -> Option<Sample<'_>> {
-        (self.totals.cycles > 0).then(|| Sample { cycles: self.totals.cycles, logs: &self.totals.logs, tp: Tp::Wide(&self.totals.tp_issued) })
+        (self.totals.cycles > 0).then(|| Sample { cycles: self.totals.cycles, logs: &self.totals.logs, tp: Tp::Wide(&self.totals.tp_issued), chip: &self.totals.chip })
     }
 }
 
@@ -71,6 +85,7 @@ pub struct Sample<'a> {
     pub cycles: u64,
     pub logs: &'a UnitLogs,
     pub tp: Tp<'a>,
+    pub chip: &'a ChipLog,
 }
 
 /// What a group of units is and how it is laid out on the chip.
@@ -344,7 +359,7 @@ mod tests {
         logs.l1d.hits = vec![3, 0];
         logs.l1d.misses = vec![1, 0];
         logs.l1d.mshr_stalls = vec![400, 0];
-        history.push(100, 100, logs, &[100, 50, 0, 25]);
+        history.push(100, 100, logs, &[100, 50, 0, 25], ChipLog::default());
 
         let s = history.sample(0).unwrap();
         assert_eq!(Metric::L1dHitRate.values(&s, &hello), [Some(75.0), None]);
@@ -360,7 +375,7 @@ mod tests {
         for _ in 0..2 {
             let mut logs = UnitLogs::default();
             logs.l1d.bytes_read = vec![200, 100];
-            history.push(0, 100, logs, &[10, 20, 30, 40]);
+            history.push(0, 100, logs, &[10, 20, 30, 40], ChipLog::default());
         }
         let whole = history.whole_run().unwrap();
         assert_eq!(whole.cycles, 200);

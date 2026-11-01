@@ -23,7 +23,9 @@ Recordings can also be handled from the window:
 - **Units**: per-unit heatmaps for one metric, as a chip snapshot and over time.
 - **Architecture**: a block diagram of the simulated chip. Arches describes its own topology (`Topology` in `util/live-stream.hpp`), recording each group of units where `run_sim_trax` builds it, so the diagram follows architecture changes without touching the visualizer. Groups that contain other units, such as the TM, are drawn once per unit, with that unit's own share of the units inside it grouped as heatmaps and colored swatches. Blocks can be colored per unit by activity, hit rate or MSHR stalls, and link width shows bandwidth used. Hover a block for its configuration.
 
-`--tab charts|units|architecture` picks the tab to open at startup.
+- **Summary**: a memory chart of the selected interval or the whole run, laid out and colored like Nsight Compute's ([reference](docs/memory-chart-example.png)). Green boxes are the instruction types that touch memory, with how many were issued; navy blocks are the hardware from the topology (L1d$, atomic registers, L2$, crossbar, L3$, DRAM) with cache hit rates. Every link is colored by % of peak bandwidth on the scale at the right, where markers show each link's value; idle links are black.
+
+`--tab charts|units|architecture|summary` picks the tab to open at startup.
 
 Then run Arches from the `live-stream` branch. It connects automatically, and if the visualizer isn't running it continues without it.
 

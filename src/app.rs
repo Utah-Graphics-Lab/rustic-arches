@@ -10,6 +10,7 @@ use crate::model::{CACHE_LEVELS, Run, Series};
 use crate::net::{self, Event, Feed, Tagged};
 use crate::protocol::{Frame, Message};
 use crate::diagram::DiagramView;
+use crate::memory_chart;
 use crate::units_view::{Selection, UnitsView};
 
 const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
@@ -93,6 +94,7 @@ pub enum Tab {
     Charts,
     Units,
     Architecture,
+    Summary,
 }
 
 impl ArchesApp {
@@ -431,6 +433,7 @@ impl ArchesApp {
             ui.selectable_value(&mut self.tab, Tab::Charts, "Charts");
             ui.selectable_value(&mut self.tab, Tab::Units, "Units");
             ui.selectable_value(&mut self.tab, Tab::Architecture, "Architecture");
+            ui.selectable_value(&mut self.tab, Tab::Summary, "Summary");
         });
         ui.separator();
 
@@ -447,6 +450,7 @@ impl ArchesApp {
                 egui::ScrollArea::vertical().show(ui, |ui| self.units_view.show(ui, run, &mut self.selection));
             }
             Tab::Architecture => self.diagram_view.show(ui, run, &mut self.selection),
+            Tab::Summary => memory_chart::show(ui, run, &mut self.selection),
         }
     }
 
