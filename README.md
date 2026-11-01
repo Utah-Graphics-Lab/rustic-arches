@@ -26,7 +26,7 @@ The window size and position, the tab, the Units metric, the Architecture overla
 - **Units**: per-unit heatmaps for one metric, as a chip snapshot and over time.
 - **Architecture**: a block diagram of the simulated chip. Arches describes its own topology (`Topology` in `util/live-stream.hpp`), recording each group of units where `run_sim_trax` builds it, so the diagram follows architecture changes without touching the visualizer. Groups that contain other units, such as the TM, are drawn once per unit, with that unit's own share of the units inside it grouped as heatmaps and colored swatches. Blocks can be colored per unit by activity, hit rate or MSHR stalls, and link width shows bandwidth used. Hover a block for its configuration.
 
-- **Summary**: a memory chart of the selected interval or the whole run, laid out and colored like Nsight Compute's ([reference](docs/memory-chart-example.png)). Green boxes are the instruction types that touch memory, with how many were issued; navy blocks are the hardware from the topology (L1d$, atomic registers, L2$, crossbar, L3$, DRAM) with cache hit rates. Every link is colored by % of peak bandwidth on the scale at the right, where markers show each link's value; idle links are black.
+- **Summary**: a memory chart of the selected interval or the whole run, laid out and colored like Nsight Compute's ([reference](docs/memory-chart-example.png)). Green boxes are the instruction types that touch memory, with how many were issued; navy blocks are the hardware from the topology (L1d$, atomic registers, L2$, crossbar, L3$, DRAM) with cache hit rates. Every link is colored by % of peak bandwidth on the scale at the right, where markers show each link's value; idle links are black. Each instruction type's link to the L1d$ is labeled with the requests its units sent (loads and stores from the TPs, texture and ray requests from the texture unit and RT core). Between caches, the top arrow is data returned, the middle one requests, and the bottom one store bytes, which bypass the caches on their way to DRAM. Hover a block for its traffic and configuration.
 
 ### Scrubbing and playback
 
@@ -57,8 +57,23 @@ Bookmarks are saved with the recording: each change is appended to the `.arches`
 ### Export
 
 - **File ▸ Export ▸ Time series…** writes every chart's series, one row per logging interval: CSV, or JSON (with the run's configuration and bookmarks) if the file name ends in `.json`. Series that are undefined in an interval, such as a hit rate with no accesses, are left empty.
-- **File ▸ Export ▸ Per-unit data on view…** writes every heatmap metric and the raw per-unit counters (cache hits, half-misses, misses, MSHR stalls and bytes read, DRAM bytes and requests, rays, instructions issued per TP) for the interval or range on view, or the whole run. CSV has one row per unit and value (`cycle_start, cycle_end, section, name, measure, unit_index, unit, value`); JSON nests them by metric and adds the chip-wide instruction mix.
+- **File ▸ Export ▸ Per-unit data on view…** writes every heatmap metric and the raw per-unit counters (cache hits, half-misses, misses, MSHR stalls, bytes read and written, L1d$ requests by source, DRAM bytes and requests, rays, instructions issued per TP) for the interval or range on view, or the whole run. CSV has one row per unit and value (`cycle_start, cycle_end, section, name, measure, unit_index, unit, value`); JSON nests them by metric and adds the chip-wide instruction mix.
 - **Save as PNG…** in the right-click menu of a chart, the Units heatmap or timeline, the Architecture diagram or the memory chart saves what is on screen of it, at screen resolution. Right-click the framebuffer for **Save frame as PNG…**, which saves the snapshot on view at full resolution.
+
+### Summary and analysis
+
+- **Summary** (side panel): cycles, IPC, TP issue slots used, stalls, hit/half-miss/miss rates and MSHR stalls per cache level, DRAM read and write bandwidth and ray throughput. The **Viewing** column covers the interval or range on view and the **Run** column the whole run, followed by rows that only describe whole runs (simulated time, frame time, power, wall time). Viewing is left out when the whole run is on view.
+- **Bottlenecks** (side panel): rules over the same figures that flag the likely limiter of the interval or range on view. Limits (orange) are counted in the section title; notes (blue) are context. The rules:
+  - **Bandwidth bound**: reads from DRAM or a cache use 70% of its peak bandwidth or more.
+  - **MSHRs limit outstanding misses**: a cache's banks stall on a full MSHR file in 20% of bank-cycles or more while the level below it is under 50% of peak. If the level below is bandwidth bound, that explains the stalls and nothing is added; otherwise it is a note.
+  - **Latency bound**: TPs stall on operands in 30% of their slots or more. The advice follows the instruction type they wait on most (loads and atomics, ray tracing, texture sampling, thread fetch).
+  - **Functional units busy**: TPs stall on a busy unit in 20% of their slots or more.
+  - **Most accesses miss** (note): half or more of a level's accesses miss, at 0.05 accesses per cycle or more, with its size per unit.
+  - **Uneven load** (note): instructions issued per TP spread by half the mean or more.
+- **Outlier units** (Units tab): with **Mark outliers** on, heatmap cells far from the chip median for the metric on view are outlined in magenta and listed under the legend. A unit is an outlier when its robust z-score, (value − median) / (1.4826 × median absolute deviation), is 3.5 or more, and it is at least 5% of the color scale from the median. The cutoff keeps chance deviations out at thousands of TPs. Hover an outlined cell to see how far off it is.
+- **Compare with recording…** (File menu) loads a second recording as a baseline. Its charts are drawn as dashed lines under this run's, in the same colors, and the Summary gains a **Baseline** column with its whole-run figures. **Stop comparing** removes it. A difference heatmap is not implemented; the per-unit layout differs between configurations, so the overlay and the Baseline column cover comparison.
+
+Per-source L1d$ requests and the write arrows need an Arches build that streams `load_requests`, `store_requests`, `texture_requests`, `rt_requests` and `bytes_written` (see `docs/live-stream.md` in Arches). With older recordings, only texture requests are labeled and the write arrows between caches are left out.
 
 `--tab charts|units|architecture|summary` picks the tab to open at startup.
 

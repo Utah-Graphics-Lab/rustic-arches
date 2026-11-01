@@ -140,6 +140,13 @@ pub struct UnitCacheLogs {
     pub misses: Vec<u64>,
     pub mshr_stalls: Vec<u64>,
     pub bytes_read: Vec<u64>,
+    /// Store bytes passed on toward DRAM; stores bypass the caches. Newer Arches builds only.
+    pub bytes_written: Vec<u64>,
+    /// L1d$ only, newer Arches builds: requests accepted, by the unit that sent them.
+    pub load_requests: Vec<u64>,
+    pub store_requests: Vec<u64>,
+    pub texture_requests: Vec<u64>,
+    pub rt_requests: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

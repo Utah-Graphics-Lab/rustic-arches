@@ -1,12 +1,12 @@
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, ColorImage, Key, KeyboardShortcut, Modifiers, RichText, Ui};
-use egui_plot::{Legend, Line, Plot, PlotPoints, VLine};
+use egui_plot::{Legend, Line, LineStyle, Plot, PlotPoints, VLine};
 use serde::{Deserialize, Serialize};
 
-use crate::model::{CACHE_LEVELS, Run, Series};
+use crate::model::{Baseline, CACHE_LEVELS, Run, Series};
 use crate::net::{self, Event, Feed, Tagged};
 use crate::protocol::{self, Bookmark, Frame, Message};
 use crate::diagram::{DiagramView, Overlay};
@@ -15,6 +15,7 @@ use crate::frames::Frames;
 use crate::memory_chart;
 use crate::selection::Selection;
 use crate::snapshot;
+use crate::summary;
 use crate::units::Metric;
 use crate::units_view::UnitsView;
 
@@ -36,6 +37,7 @@ struct Settings {
     notify: bool,
     animate_replays: bool,
     units_metric: Metric,
+    mark_outliers: bool,
     diagram_overlay: Overlay,
     show_changes: bool,
 }
@@ -48,6 +50,7 @@ impl Default for Settings {
             notify: true,
             animate_replays: false,
             units_metric: UnitsView::default().metric,
+            mark_outliers: true,
             diagram_overlay: DiagramView::default().overlay,
             show_changes: false,
         }
@@ -117,6 +120,10 @@ pub struct ArchesApp {
     focus_bookmark: Option<usize>,
     /// "Save frame as PNG…" was picked; the dialog runs at the end of the frame.
     save_frame: bool,
+    /// A second run to compare against: its charts are drawn dashed, its figures join the Summary.
+    baseline: Option<Baseline>,
+    /// A baseline being read in the background.
+    loading_baseline: Option<Receiver<Result<Baseline, String>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -153,6 +160,7 @@ impl ArchesApp {
             units_view: {
                 let mut view = UnitsView::default();
                 view.metric = settings.units_metric;
+                view.mark_outliers = settings.mark_outliers;
                 view
             },
             diagram_view: DiagramView { overlay: settings.diagram_overlay },
@@ -161,6 +169,40 @@ impl ArchesApp {
             bookmarks_edited: false,
             focus_bookmark: None,
             save_frame: false,
+            baseline: None,
+            loading_baseline: None,
+        }
+    }
+
+    fn compare_dialog(&mut self, frame: &eframe::Frame, ctx: &egui::Context) {
+        let picked = file_dialog(frame).set_title("Compare with recording").add_filter("Arches recording", &["arches"]).add_filter("All files", &["*"]).pick_file();
+        let Some(path) = picked else { return };
+        let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        self.note(format!("reading {name} to compare"));
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = Run::load(&path).map(|run| Baseline { name: name.clone(), run }).map_err(|e| format!("could not compare with {name}: {e:#}"));
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+        self.loading_baseline = Some(rx);
+    }
+
+    fn receive_baseline(&mut self) {
+        let Some(rx) = &self.loading_baseline else { return };
+        match rx.try_recv() {
+            Ok(Ok(baseline)) => {
+                self.report(Ok(format!("comparing with {}", baseline.name)));
+                self.baseline = Some(baseline);
+                self.loading_baseline = None;
+            }
+            Ok(Err(e)) => {
+                self.report(Err(e));
+                self.loading_baseline = None;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => self.loading_baseline = None,
         }
     }
 
@@ -272,6 +314,7 @@ impl ArchesApp {
             notify: self.notify,
             animate_replays: self.animate_replays,
             units_metric: self.units_view.metric,
+            mark_outliers: self.units_view.mark_outliers,
             diagram_overlay: self.diagram_view.overlay,
             show_changes: self.frames.show_changes,
         }
@@ -419,7 +462,7 @@ impl ArchesApp {
         match message {
             Message::Hello(hello) => {
                 self.run = Some(Run::new(*hello));
-                self.units_view = UnitsView::default();
+                self.units_view.reset();
                 self.selection = Selection::default();
                 self.frames = Frames::default();
                 self.bookmarks_dirty = false;
@@ -498,7 +541,7 @@ impl ArchesApp {
                     ui.colored_label(Color32::from_rgb(230, 80, 80), error);
                 }
                 (_, Some((true, _))) => {
-                    ui.weak("unsaved · File ▸ Save run as… to keep it");
+                    ui.weak("unsaved · Save run as… in the File menu to keep it");
                 }
                 (_, Some((false, name))) => {
                     ui.weak(format!("saving to {name}"));
@@ -610,52 +653,14 @@ impl ArchesApp {
             if let Some(addr) = &self.listen_addr {
                 ui.label(format!("Listening on {addr} (Arches: --live-host / --live-port)."));
             }
-            ui.label("Or open a saved run with File ▸ Open recording…, or drop one on this window.");
+            ui.label("Or open a saved run from the File menu, or drop one on this window.");
             self.message_log(ui);
             return;
         };
 
         ui.separator();
-        egui::CollapsingHeader::new("Summary").default_open(true).show(ui, |ui| {
-            egui::Grid::new("summary").num_columns(2).striped(true).show(ui, |ui| {
-                let t = &run.totals;
-                let cycles = run.cycle().max(1) as f64;
-                let seconds = cycles / run.hello.core_clock_hz;
-                row(ui, "Intervals", run.intervals.to_string());
-                row(ui, "Simulated time", format!("{:.3} ms", seconds * 1e3));
-                row(ui, "Avg IPC (chip)", format!("{:.1}", run.issued.iter().sum::<u64>() as f64 / cycles));
-                row(ui, "DRAM read", format!("{} B ({:.1} GB/s)", si(t.dram_bytes_read as f64), t.dram_bytes_read as f64 / seconds / 1e9));
-                for (level, name) in CACHE_LEVELS.iter().enumerate() {
-                    let log = &t.caches[level];
-                    let total = log.accesses().max(1) as f64;
-                    row(
-                        ui,
-                        &format!("{name} hit / half / miss"),
-                        format!(
-                            "{:.1}% / {:.1}% / {:.1}%",
-                            100.0 * log.hits as f64 / total,
-                            100.0 * log.half_misses as f64 / total,
-                            100.0 * log.misses as f64 / total
-                        ),
-                    );
-                }
-                if run.hello.has_rt_core != 0 {
-                    row(ui, "Rays", si(t.rays as f64));
-                }
-                if let Some(done) = &run.done {
-                    row(ui, "Frame time", format!("{:.3} ms", done.frame_time_s * 1e3));
-                    row(ui, "MRays/s", format!("{:.0}", done.rays as f64 / done.frame_time_s / 1e6));
-                    // Arches reports 0 W when no power model is configured
-                    if let Some(power) = done.power_w.filter(|&p| p > 0.0) {
-                        row(ui, "Power", format!("{power:.2} W"));
-                    }
-                    if let Some(energy) = done.energy_j.filter(|&e| e > 0.0) {
-                        row(ui, "Energy", format!("{:.2} mJ", energy * 1e3));
-                    }
-                    row(ui, "Wall time", format!("{:.0} s", done.wall_time_s));
-                }
-            });
-        });
+        summary::show(ui, run, &mut self.selection, self.baseline.as_ref());
+        summary::bottlenecks(ui, run, &self.selection);
 
         self.bookmarks_ui(ui);
         let Some(run) = &self.run else { return };
@@ -725,7 +730,7 @@ impl ArchesApp {
                     (Some((_, end)), None) => vec![end as f64],
                     (None, _) => Vec::new(),
                 };
-                if let Some(cycle) = Self::charts(ui, run, &markers) {
+                if let Some(cycle) = Self::charts(ui, run, self.baseline.as_ref(), &markers) {
                     let extend = ui.input(|i| i.modifiers.shift);
                     self.selection.pick(history.index_at(cycle), history.intervals.len(), extend);
                 }
@@ -739,31 +744,24 @@ impl ArchesApp {
     }
 
     /// `markers`: cycles marking the selection, drawn as vertical lines. Returns the cycle clicked in a chart.
-    fn charts(ui: &mut Ui, run: &Run, markers: &[f64]) -> Option<f64> {
+    fn charts(ui: &mut Ui, run: &Run, baseline: Option<&Baseline>, markers: &[f64]) -> Option<f64> {
         let mut clicked = None;
         let bookmarks: Vec<f64> = run.bookmarks.iter().map(|b| b.cycle as f64).collect();
         let markers = &Marks { selection: markers, bookmarks: &bookmarks };
+        let base_charts = baseline.map(|b| chart_specs(&b.run));
         egui::ScrollArea::vertical().show(ui, |ui| {
+            if let Some(baseline) = baseline {
+                ui.horizontal(|ui| {
+                    ui.weak("Dashed lines:");
+                    ui.label(format!("{} ({})", baseline.name, run_name(&baseline.run)));
+                    ui.weak("· Stop comparing in the File menu hides them");
+                });
+            }
             ui.columns(2, |cols| {
-                clicked = chart(
-                    &mut cols[0],
-                    markers,
-                    "Bandwidth utilization",
-                    "% of peak",
-                    &[("DRAM", &run.bandwidth_util[0]), ("L3$", &run.bandwidth_util[1]), ("L2$", &run.bandwidth_util[2]), ("L1d$", &run.bandwidth_util[3])],
-                );
-                clicked = clicked.or(chart(&mut cols[1], markers, "DRAM read bandwidth", "GB/s", &[("DRAM", &run.dram_gbps)]));
-
-                clicked = clicked.or(chart(&mut cols[0], markers, "Hit rate", "%", &levels(&run.hit_rate)));
-                clicked = clicked.or(chart(&mut cols[1], markers, "Half-miss rate", "%", &levels(&run.half_miss_rate)));
-
-                clicked = clicked.or(chart(&mut cols[0], markers, "MSHR stalls", "% of bank-cycles", &levels(&run.mshr_stall_rate)));
-                clicked = clicked.or(chart(&mut cols[1], markers, "Instructions per cycle (chip)", "IPC", &[("IPC", &run.ipc)]));
-
-                if run.hello.has_rt_core != 0 {
-                    clicked = clicked.or(chart(&mut cols[0], markers, "Ray throughput", "MRays/s", &[("RT core", &run.mrays_per_s)]));
+                for spec in chart_specs(run) {
+                    let base = base_charts.as_ref().and_then(|b| b.iter().find(|s| s.title == spec.title)).map_or(&[][..], |s| &s.lines[..]);
+                    clicked = clicked.or(chart(&mut cols[spec.column], markers, spec.title, spec.unit, &spec.lines, base));
                 }
-                clicked = clicked.or(chart(&mut cols[1], markers, "Simulation speed", "kHz", &[("rate", &run.sim_rate_khz)]));
             });
 
             ui.add_space(8.0);
@@ -777,6 +775,7 @@ impl eframe::App for ArchesApp {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_events();
+        self.receive_baseline();
         self.send_alerts(&ctx);
 
         // before the views read the selection this frame
@@ -801,6 +800,7 @@ impl eframe::App for ArchesApp {
         let (mut export_series, mut export_units) = (false, false);
         let mut reopen = None;
         let mut save = ctx.input_mut(|i| i.consume_shortcut(&SAVE)) && can_save;
+        let mut compare = false;
         let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
         let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
 
@@ -844,6 +844,15 @@ impl eframe::App for ArchesApp {
                         ui.weak("Right-click a chart, heatmap or the framebuffer to save it as PNG");
                     });
                     ui.separator();
+                    let label = if self.loading_baseline.is_some() { "Reading the baseline…" } else { "Compare with recording…" };
+                    compare |= ui
+                        .add_enabled(self.loading_baseline.is_none(), egui::Button::new(label))
+                        .on_hover_text("Load a second run as a baseline: its charts are drawn dashed under this run's, and its figures join the Summary")
+                        .clicked();
+                    if ui.add_enabled(self.baseline.is_some(), egui::Button::new("Stop comparing")).clicked() {
+                        self.baseline = None;
+                    }
+                    ui.separator();
                     ui.checkbox(&mut self.notify, "Notify when a live run ends")
                         .on_hover_text("When the window is in the background: a desktop notification and a taskbar flash when a run finishes or its stream drops");
                     ui.checkbox(&mut self.animate_replays, "Animate replays")
@@ -867,6 +876,8 @@ impl eframe::App for ArchesApp {
             self.open_dialog(frame);
         } else if save {
             self.save_dialog(frame);
+        } else if compare {
+            self.compare_dialog(frame, &ctx);
         } else if export_series || export_units {
             self.export_dialog(frame, export_units);
         } else if let Some(path) = reopen.or(dropped) {
@@ -1042,8 +1053,33 @@ struct Marks<'a> {
     bookmarks: &'a [f64],
 }
 
-/// Returns the cycle clicked, if the chart was clicked.
-fn chart(ui: &mut Ui, markers: &Marks, title: &str, unit: &str, lines: &[(&str, &Series)]) -> Option<f64> {
+/// One chart of the Charts tab, for one run.
+struct ChartSpec<'a> {
+    column: usize,
+    title: &'static str,
+    unit: &'static str,
+    lines: Vec<(&'static str, &'a Series)>,
+}
+
+fn chart_specs(run: &Run) -> Vec<ChartSpec<'_>> {
+    let spec = |column, title, unit, lines| ChartSpec { column, title, unit, lines };
+    let mut specs = vec![
+        spec(0, "Bandwidth utilization", "% of peak", vec![("DRAM", &run.bandwidth_util[0]), ("L3$", &run.bandwidth_util[1]), ("L2$", &run.bandwidth_util[2]), ("L1d$", &run.bandwidth_util[3])]),
+        spec(1, "DRAM read bandwidth", "GB/s", vec![("DRAM", &run.dram_gbps)]),
+        spec(0, "Hit rate", "%", levels(&run.hit_rate).to_vec()),
+        spec(1, "Half-miss rate", "%", levels(&run.half_miss_rate).to_vec()),
+        spec(0, "MSHR stalls", "% of bank-cycles", levels(&run.mshr_stall_rate).to_vec()),
+        spec(1, "Instructions per cycle (chip)", "IPC", vec![("IPC", &run.ipc)]),
+    ];
+    if run.hello.has_rt_core != 0 {
+        specs.push(spec(0, "Ray throughput", "MRays/s", vec![("RT core", &run.mrays_per_s)]));
+    }
+    specs.push(spec(1, "Simulation speed", "kHz", vec![("rate", &run.sim_rate_khz)]));
+    specs
+}
+
+/// Returns the cycle clicked, if the chart was clicked. `baseline`: the same lines of the run compared against.
+fn chart(ui: &mut Ui, markers: &Marks, title: &str, unit: &str, lines: &[(&str, &Series)], baseline: &[(&str, &Series)]) -> Option<f64> {
     let chart = ui.vertical(|ui| {
         ui.label(RichText::new(title).strong());
         Plot::new(title)
@@ -1058,6 +1094,10 @@ fn chart(ui: &mut Ui, markers: &Marks, title: &str, unit: &str, lines: &[(&str, 
             // hid them whenever the 10k ticks landed just under it
             .custom_x_axes(vec![egui_plot::AxisHints::new_x().formatter(|mark, _| si(mark.value)).label_spacing(32.0..=48.0)])
             .show(ui, |plot| {
+                // unnamed, so the legend lists each unit once
+                for &(name, series) in baseline {
+                    plot.line(Line::new("", PlotPoints::Borrowed(&series.0)).color(series_color(name).gamma_multiply(0.8)).style(LineStyle::dashed_loose()));
+                }
                 for &(name, series) in lines {
                     plot.line(Line::new(name, PlotPoints::Borrowed(&series.0)).color(series_color(name)));
                 }

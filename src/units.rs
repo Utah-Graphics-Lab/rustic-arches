@@ -22,6 +22,9 @@ pub struct UnitInterval {
 pub struct ChipLog {
     /// Instructions issued per type, indexed like `Hello::instr_types`.
     pub issued: Vec<u64>,
+    /// TP-cycles stalled, by the type of the instruction waited on (data) or the busy unit (resource).
+    pub resource_stalls: Vec<u64>,
+    pub data_stalls: Vec<u64>,
     pub texture_loads: u64,
     pub dram_bytes_written: u64,
 }
@@ -47,6 +50,8 @@ impl UnitTotals {
         add(&mut self.logs.rtc.rays, &logs.rtc.rays);
         add_iter(&mut self.tp_issued, tp_issued);
         add(&mut self.chip.issued, &chip.issued);
+        add(&mut self.chip.resource_stalls, &chip.resource_stalls);
+        add(&mut self.chip.data_stalls, &chip.data_stalls);
         self.chip.texture_loads += chip.texture_loads;
         self.chip.dram_bytes_written += chip.dram_bytes_written;
     }
@@ -370,6 +375,11 @@ fn add_cache(total: &mut UnitCacheLogs, delta: &UnitCacheLogs) {
     add(&mut total.misses, &delta.misses);
     add(&mut total.mshr_stalls, &delta.mshr_stalls);
     add(&mut total.bytes_read, &delta.bytes_read);
+    add(&mut total.bytes_written, &delta.bytes_written);
+    add(&mut total.load_requests, &delta.load_requests);
+    add(&mut total.store_requests, &delta.store_requests);
+    add(&mut total.texture_requests, &delta.texture_requests);
+    add(&mut total.rt_requests, &delta.rt_requests);
 }
 
 #[cfg(test)]

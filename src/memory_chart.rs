@@ -84,6 +84,10 @@ struct Level {
     /// Bytes returned to the column on the left.
     bytes: u64,
     utilization: Option<f32>,
+    /// Store bytes passed on to the next column, where Arches counts them.
+    written: Option<u64>,
+    /// Bandwidth the writes into this level use, as a share of its peak.
+    write_utilization: Option<f32>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -117,22 +121,28 @@ fn chart(s: &Sample, hello: &Hello) -> Chart {
                 issued,
                 utilization: (issued as f64 / slots) as f32,
                 target: if target == Target::Atomic && !has("atomic") { Target::L1d } else { target },
-                requests: (instr == "SAMPLE2D").then_some(s.chip.texture_loads),
+                requests: requests(instr, s),
             })
         })
         .collect();
 
     let caches = [("l1d", "L1d$", &s.logs.l1d), ("l2", "L2$", &s.logs.l2), ("l3", "L3$", &s.logs.l3)];
-    let levels = caches
+    let mut levels: Vec<Level> = caches
         .into_iter()
         .filter(|(_, _, log)| !log.hits.is_empty())
         .map(|(id, title, log)| {
             let [hits, half_misses, misses, bytes] = [&log.hits, &log.half_misses, &log.misses, &log.bytes_read].map(|v| v.iter().sum::<u64>());
             let requests = hits + half_misses + misses;
             let hit_rate = (requests > 0).then(|| (100.0 * hits as f64 / requests as f64) as f32);
-            Level { id, title, requests, hit_rate, bytes, utilization: units::link_utilization(id, s, hello) }
+            let written = (!log.bytes_written.is_empty()).then(|| log.bytes_written.iter().sum());
+            Level { id, title, requests, hit_rate, bytes, utilization: units::link_utilization(id, s, hello), written, write_utilization: None }
         })
         .collect();
+    // a level is written what the level on its left passes on
+    for i in 1..levels.len() {
+        let peak = if levels[i].id == "l2" { hello.l2.peak_bytes_per_cycle } else { hello.l3.peak_bytes_per_cycle };
+        levels[i].write_utilization = levels[i - 1].written.filter(|_| peak > 0.0).map(|w| (w as f64 / cycles / peak) as f32);
+    }
 
     let d = &s.logs.dram;
     let dram = (!d.bytes_read.is_empty()).then(|| {
@@ -146,6 +156,30 @@ fn chart(s: &Sample, hello: &Hello) -> Chart {
         }
     });
     Chart { rows, levels, dram, crossbar: has("xbar") }
+}
+
+/// L1d$ requests an instruction type's units sent: per source on newer Arches builds; older ones
+/// only count texture requests.
+fn requests(instr: &str, s: &Sample) -> Option<u64> {
+    let l1d = &s.logs.l1d;
+    let source = match instr {
+        "LOAD" => &l1d.load_requests,
+        "STORE" => &l1d.store_requests,
+        "SAMPLE2D" => &l1d.texture_requests,
+        "TRACERAY" => &l1d.rt_requests,
+        _ => return None,
+    };
+    if source.is_empty() {
+        (instr == "SAMPLE2D").then_some(s.chip.texture_loads)
+    } else {
+        Some(source.iter().sum())
+    }
+}
+
+/// Store bytes the level on `level`'s left passed on to it.
+fn written_into(levels: &[Level], level: &Level) -> Option<u64> {
+    let i = levels.iter().position(|l| l.id == level.id)?;
+    levels.get(i.checked_sub(1)?)?.written
 }
 
 /// Link color: black when idle, otherwise the % of peak ramp.
@@ -264,7 +298,7 @@ pub fn show(ui: &mut Ui, run: &Run, selection: &mut Selection) {
     ui.horizontal(|ui| selection.controls(ui, history));
     let Some(sample) = selection.sample(history) else { return };
     ui.small(format!(
-        "Memory chart — {}. Links are colored by bandwidth used as % of peak (instruction links by % of issue slots); black links are idle. Hover a block for its configuration.",
+        "Memory chart — {}. Links are colored by bandwidth used as % of peak (instruction links by % of issue slots); black links are idle. Between caches, the top arrow is data returned, the middle one requests, and the bottom one store bytes, which bypass the caches on their way to DRAM. Hover a block for its traffic and configuration.",
         selection.describe(history)
     ));
     ui.add_space(6.0);
@@ -384,7 +418,11 @@ fn draw(canvas: &Canvas, c: &Chart, hello: &Hello, height: f32) -> Vec<Hover> {
             Col::Cache(level) => {
                 let hit = level.hit_rate.map_or("–".to_owned(), |h| format!("{h:.2} %"));
                 canvas.block(r, HARDWARE, &format!("{}\n\nHit Rate:\n{hit}", level.title));
-                hovers.push(Hover { rect: r, title: level.title.to_owned(), props: props(level.id) });
+                let mut traffic = vec![("Cached accesses".to_owned(), amount(level.requests, "Req")), ("Bytes returned".to_owned(), amount(level.bytes, "B"))];
+                if let Some(w) = level.written {
+                    traffic.push(("Store bytes passed on".to_owned(), amount(w, "B")));
+                }
+                hovers.push(Hover { rect: r, title: level.title.to_owned(), props: [traffic, props(level.id)].concat() });
             }
             Col::Crossbar => {
                 canvas.vertical_block(r, HARDWARE, "Crossbar");
@@ -405,13 +443,23 @@ fn draw(canvas: &Canvas, c: &Chart, hello: &Hello, height: f32) -> Vec<Hover> {
                     canvas.arrow(x0, x1, mid + 22.0, color, &amount(level.requests, "Req"), false);
                     canvas.port(x, mid - 26.0, mid + 30.0, color);
                     markers.push(level.utilization);
+                    // stores, written through from the level on the left
+                    if let Some(w) = written_into(&c.levels, level) {
+                        let color = ramp(level.write_utilization);
+                        canvas.arrow(x0, x1, mid + 58.0, color, &amount(w, "B"), false);
+                        canvas.port(x, mid + 46.0, mid + 66.0, color);
+                        markers.push(level.write_utilization);
+                    }
                 }
                 Col::Crossbar => {
                     // carries the L3's traffic, labeled on the far side
-                    let next = cols.get(i + 1).and_then(|(c, _)| if let Col::Cache(l) = c { l.utilization } else { None });
-                    let color = ramp(next);
+                    let next = cols.get(i + 1).and_then(|(c, _)| if let Col::Cache(l) = c { Some(*l) } else { None });
+                    let color = ramp(next.and_then(|l| l.utilization));
                     canvas.arrow(x1, x0, mid - 14.0, color, "", false);
                     canvas.arrow(x0, x1, mid + 22.0, color, "", false);
+                    if let Some(l) = next.filter(|l| written_into(&c.levels, l).is_some()) {
+                        canvas.arrow(x0, x1, mid + 58.0, ramp(l.write_utilization), "", false);
+                    }
                 }
                 Col::Dram(d) => {
                     let (read, write) = (ramp(d.read_utilization), ramp(d.write_utilization));
@@ -482,7 +530,7 @@ mod tests {
             ..Default::default()
         };
         let mut history = UnitHistory::default();
-        let chip = ChipLog { issued: vec![50, 10, 4, 0], texture_loads: 0, dram_bytes_written: 40 };
+        let chip = ChipLog { issued: vec![50, 10, 4, 0], texture_loads: 0, dram_bytes_written: 40, ..Default::default() };
         history.push(100, 100, logs, &[50, 14], chip);
 
         let c = chart(&history.whole_run().unwrap(), &hello);
@@ -490,8 +538,31 @@ mod tests {
         assert_eq!(c.rows[0].utilization, 0.25, "50 of 2 TPs × 100 cycles");
         assert_eq!(c.rows[2].target, Target::Atomic);
         assert_eq!(c.levels.iter().map(|l| l.id).collect::<Vec<_>>(), ["l1d"], "no L2/L3 counters, so they are left out");
-        assert_eq!(c.levels[0], Level { id: "l1d", title: "L1d$", requests: 8, hit_rate: Some(50.0), bytes: 500, utilization: Some(0.5) });
+        assert_eq!(
+            c.levels[0],
+            Level { id: "l1d", title: "L1d$", requests: 8, hit_rate: Some(50.0), bytes: 500, utilization: Some(0.5), written: None, write_utilization: None }
+        );
+        assert_eq!(c.rows[0].requests, None, "older streams only count texture requests");
         assert_eq!(c.dram, Some(Dram { bytes_read: 100, bytes_written: 40, read_utilization: Some(0.25), write_utilization: Some(0.1) }));
+    }
+
+    #[test]
+    fn counts_requests_per_source_and_writes_through() {
+        let mut hello = Hello { core_clock_hz: 1e9, num_tms: 1, num_tps: 1, has_rt_core: 1, ..Default::default() };
+        hello.instr_types = ["LOAD", "STORE", "SAMPLE2D", "TRACERAY"].map(String::from).to_vec();
+        hello.l2.peak_bytes_per_cycle = 8.0;
+        let cache = |written: u64| UnitCacheLogs { hits: vec![1], bytes_written: vec![written], ..Default::default() };
+        let mut l1d = cache(400);
+        (l1d.load_requests, l1d.store_requests, l1d.texture_requests, l1d.rt_requests) = (vec![7], vec![5], vec![3], vec![2]);
+        let logs = UnitLogs { l1d, l2: cache(400), ..Default::default() };
+        let mut history = UnitHistory::default();
+        history.push(100, 100, logs, &[1], ChipLog { issued: vec![1, 1, 1, 1], texture_loads: 99, ..Default::default() });
+
+        let c = chart(&history.whole_run().unwrap(), &hello);
+        assert_eq!(c.rows.iter().map(|r| r.requests).collect::<Vec<_>>(), [Some(7), Some(5), Some(3), Some(2)], "the per-source counts win over texture_loads");
+        assert_eq!((c.levels[0].written, c.levels[0].write_utilization), (Some(400), None), "nothing is on the L1d's left to write to it");
+        assert_eq!(written_into(&c.levels, &c.levels[1]), Some(400));
+        assert_eq!(c.levels[1].write_utilization, Some(0.5), "400 B over 100 cycles at 8 B/cycle");
     }
 
     #[test]

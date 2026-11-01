@@ -169,13 +169,23 @@ fn counters(run: &Run, s: &Sample) -> Vec<Cell> {
     let l = s.logs;
     let mut groups: Vec<(&str, Kind, Vec<Field>)> = Vec::new();
     for (name, kind, c) in [("l1d", Kind::Tm, &l.l1d), ("l2", Kind::L2, &l.l2), ("l3", Kind::Partition, &l.l3)] {
-        let fields = vec![
+        let mut fields = vec![
             ("hits", "accesses", &c.hits),
             ("half_misses", "accesses", &c.half_misses),
             ("misses", "accesses", &c.misses),
             ("mshr_stalls", "bank-cycles", &c.mshr_stalls),
             ("bytes_read", "bytes", &c.bytes_read),
+            // newer Arches builds; older streams leave these empty, so they add no cells
+            ("bytes_written", "bytes", &c.bytes_written),
         ];
+        if name == "l1d" {
+            fields.extend([
+                ("load_requests", "requests", &c.load_requests),
+                ("store_requests", "requests", &c.store_requests),
+                ("texture_requests", "requests", &c.texture_requests),
+                ("rt_requests", "requests", &c.rt_requests),
+            ]);
+        }
         groups.push((name, kind, fields));
     }
     groups.push(("dram", Kind::Partition, vec![("bytes_read", "bytes", &l.dram.bytes_read), ("loads", "requests", &l.dram.loads), ("stores", "requests", &l.dram.stores)]));

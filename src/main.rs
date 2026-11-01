@@ -1,3 +1,4 @@
+mod analysis;
 mod app;
 mod diagram;
 mod export;
@@ -9,6 +10,7 @@ mod net;
 mod protocol;
 mod selection;
 mod snapshot;
+mod summary;
 mod units;
 mod units_view;
 

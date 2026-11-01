@@ -206,6 +206,23 @@ def main(stream_path, log_path, png_path=None):
             summed = sum(s["tp"][field][names.index(name)] for s in stats)
             c.equal(f"total TP {block} {name} (per TP)", summed // num_tps, int(value))
 
+    # 2b. L1d$ requests by source and write traffic (streams that carry them). Over the whole run every request
+    # an L1d$ accepted is a cached access (hit, half miss or miss) or an uncached one; misses are counted a few
+    # cycles after the request is accepted, so this only holds for the totals, not per interval.
+    units = [s["units"] for s in stats if s.get("units")]
+    if units and "load_requests" in units[0]["l1d"]:
+        def unit_total(key, field):
+            return sum(sum(u[key][field]) for u in units)
+
+        accepted = sum(unit_total("l1d", f) for f in ("load_requests", "store_requests", "texture_requests", "rt_requests"))
+        cached = sum(unit_total("l1d", f) for f in ("hits", "half_misses", "misses"))
+        c.equal("total L1d$ requests by source = accesses + uncached", accepted, cached + total(["l1d", "uncached_requests"]))
+        # stores bypass the caches, so each level passes on the same bytes, and DRAM writes them
+        written = unit_total("l1d", "bytes_written")
+        for key in ("l2", "l3"):
+            c.equal(f"total {key} bytes written = L1d$ bytes written", unit_total(key, "bytes_written"), written)
+        c.equal("total DRAM bytes written = L1d$ bytes written", total(["dram", "bytes_written"]), written)
+
     if done:
         c.equal("DONE cycles", done["cycles"], int(re.search(r"^Cycles: (\d+)", log, re.M).group(1)))
 

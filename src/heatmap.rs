@@ -2,6 +2,9 @@
 
 use std::ops::RangeInclusive;
 
+/// Outline of marked cells (outliers).
+pub const MARKED: Color32 = Color32::from_rgb(255, 70, 200);
+
 use eframe::egui::{self, Color32, ColorImage, Rect, Response, Sense, Stroke, TextureHandle, TextureOptions, Ui, pos2, vec2};
 
 /// Sequential blue ramp, darkest first (steps 700 → 100 of the reference palette).
@@ -40,7 +43,8 @@ pub fn color(value: Option<f32>, (lo, hi): (f32, f32), dark: bool) -> Color32 {
 }
 
 /// Draws `values` (row-major, `rows × cols`) as square cells. Returns the response and the hovered index.
-pub fn grid(ui: &mut Ui, rows: usize, cols: usize, values: &[Option<f32>], range: (f32, f32), max_cell: f32) -> (Response, Option<usize>) {
+/// `marked`: cells to outline, such as outliers.
+pub fn grid(ui: &mut Ui, rows: usize, cols: usize, values: &[Option<f32>], range: (f32, f32), max_cell: f32, marked: &[usize]) -> (Response, Option<usize>) {
     let dark = ui.visuals().dark_mode;
     let cell = (ui.available_width() / cols.max(1) as f32).min(max_cell).floor().max(2.0);
     // surface gaps separate cells once they are big enough to afford them
@@ -53,6 +57,11 @@ pub fn grid(ui: &mut Ui, rows: usize, cols: usize, values: &[Option<f32>], range
         let min = rect.min + vec2(c as f32 * cell, r as f32 * cell);
         let corner = if cell >= 12.0 { 2.0 } else { 0.0 };
         painter.rect_filled(Rect::from_min_size(min, vec2(cell - gap, cell - gap)), corner, color(*value, range, dark));
+    }
+
+    for &i in marked.iter().filter(|&&i| i < rows * cols) {
+        let min = rect.min + vec2((i % cols) as f32 * cell, (i / cols) as f32 * cell);
+        painter.rect_stroke(Rect::from_min_size(min, vec2(cell - gap, cell - gap)), 0.0, Stroke::new(1.5, MARKED), egui::StrokeKind::Inside);
     }
 
     let hovered = response.hover_pos().and_then(|p| {

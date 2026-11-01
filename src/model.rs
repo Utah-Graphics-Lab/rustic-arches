@@ -2,7 +2,13 @@
 
 use egui_plot::PlotPoint;
 
-use crate::protocol::{Bookmark, CacheConfig, CacheLog, Done, Hello, Stats};
+use std::fs::File;
+use std::io::BufReader;
+use std::path::Path;
+
+use anyhow::Context as _;
+
+use crate::protocol::{self, Bookmark, CacheConfig, CacheLog, Done, Hello, Message, Stats};
 use crate::units::{ChipLog, UnitHistory};
 
 pub const CACHE_LEVELS: [&str; 3] = ["L1d$", "L2$", "L3$"];
@@ -57,6 +63,13 @@ pub struct Run {
     pub bookmarks: Vec<Bookmark>,
 }
 
+/// A second run loaded to compare against the one on screen.
+pub struct Baseline {
+    /// File name of its recording.
+    pub name: String,
+    pub run: Run,
+}
+
 /// How much of a run is left, extrapolated from its recent intervals.
 #[derive(Debug, PartialEq)]
 pub struct Estimate {
@@ -75,6 +88,36 @@ pub struct Totals {
 impl Run {
     pub fn new(hello: Hello) -> Self {
         Self { hello, ..Default::default() }
+    }
+
+    /// Reads a whole recording, skipping its framebuffer snapshots. A recording cut short
+    /// (a run that crashed) gives the intervals before the cut.
+    pub fn load(path: &Path) -> anyhow::Result<Run> {
+        let file = File::open(path).with_context(|| format!("could not open {}", path.display()))?;
+        let mut reader = BufReader::with_capacity(1 << 20, file);
+        let mut run: Option<Run> = None;
+        loop {
+            let (ty, payload) = match protocol::read_raw(&mut reader) {
+                Ok(Some(raw)) => raw,
+                Ok(None) => break,
+                Err(_) if run.is_some() => break,
+                Err(e) => return Err(e).context("could not read the recording"),
+            };
+            if ty == protocol::FRAME {
+                continue;
+            }
+            match (protocol::decode(ty, &payload)?, &mut run) {
+                (Some(Message::Hello(hello)), _) => run = Some(Run::new(*hello)),
+                (Some(Message::Stats(stats)), Some(run)) => run.ingest(*stats),
+                (Some(Message::Done(done)), Some(run)) => run.done = Some(done),
+                (Some(Message::Bookmarks(mut list)), Some(run)) => {
+                    list.sort_by_key(|b| b.cycle);
+                    run.bookmarks = list;
+                }
+                _ => {}
+            }
+        }
+        run.context("not an Arches recording: it has no HELLO")
     }
 
     pub fn pixels(&self) -> u64 {
@@ -122,7 +165,13 @@ impl Run {
         if !stats.units.is_empty() {
             let logs = std::mem::take(&mut stats.units);
             let tp_issued = std::mem::take(&mut stats.tp.issued_per_tp);
-            let chip = ChipLog { issued: stats.tp.issued.clone(), texture_loads: stats.tu.loads, dram_bytes_written: stats.dram.bytes_written };
+            let chip = ChipLog {
+                issued: stats.tp.issued.clone(),
+                resource_stalls: stats.tp.resource_stalls.clone(),
+                data_stalls: stats.tp.data_stalls.clone(),
+                texture_loads: stats.tu.loads,
+                dram_bytes_written: stats.dram.bytes_written,
+            };
             self.units.push(stats.cycle, stats.cycles, logs, &tp_issued, chip);
         }
 
