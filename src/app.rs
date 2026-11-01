@@ -1,15 +1,15 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
-use eframe::egui::{self, Color32, ColorImage, Key, KeyboardShortcut, Modifiers, RichText, TextureHandle, TextureOptions, Ui};
+use eframe::egui::{self, Color32, ColorImage, Key, KeyboardShortcut, Modifiers, RichText, Ui};
 use egui_plot::{Legend, Line, Plot, PlotPoints, VLine};
 
 use crate::model::{CACHE_LEVELS, Run, Series};
 use crate::net::{self, Event, Feed, Tagged};
 use crate::protocol::{Frame, Message};
 use crate::diagram::DiagramView;
+use crate::frames::Frames;
 use crate::memory_chart;
 use crate::selection::Selection;
 use crate::units_view::UnitsView;
@@ -41,36 +41,6 @@ impl Source {
     }
 }
 
-/// Every framebuffer snapshot of the run, so the scrubber can go back to earlier ones.
-#[derive(Default)]
-struct Frames {
-    /// `(cycle, image)`, oldest first.
-    history: Vec<(u64, Arc<ColorImage>)>,
-    texture: Option<TextureHandle>,
-    /// Index into `history` of the image in `texture`.
-    shown: Option<usize>,
-}
-
-impl Frames {
-    /// Shows the latest snapshot taken at or before `cycle`, or the latest one if `None`.
-    fn show_at(&mut self, ctx: &egui::Context, cycle: Option<u64>) {
-        let wanted = match cycle {
-            Some(cycle) => self.history.partition_point(|f| f.0 <= cycle).checked_sub(1),
-            None => self.history.len().checked_sub(1),
-        };
-        if wanted == self.shown {
-            return;
-        }
-        self.shown = wanted;
-        let Some(i) = wanted else { return };
-        let image = self.history[i].1.clone();
-        match &mut self.texture {
-            Some(texture) => texture.set(image, TextureOptions::NEAREST),
-            None => self.texture = Some(ctx.load_texture("framebuffer", image, TextureOptions::NEAREST)),
-        }
-    }
-}
-
 pub struct ArchesApp {
     rx: Receiver<Tagged>,
     feed: Feed,
@@ -79,6 +49,8 @@ pub struct ArchesApp {
     source: Option<Source>,
     run: Option<Run>,
     frames: Frames,
+    /// First write window of the framebuffer pixel under the pointer, marked on the scrubber.
+    pixel_span: Option<(u64, u64)>,
     messages: Vec<String>,
     /// Result of the last save, shown in the status bar.
     save_note: Option<(bool, String)>,
@@ -108,6 +80,7 @@ impl ArchesApp {
             source: None,
             run: None,
             frames: Frames::default(),
+            pixel_span: None,
             messages: Vec::new(),
             save_note: None,
             animate_replays: false,
@@ -254,7 +227,7 @@ impl ArchesApp {
             rgba.extend(row.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [r, g, b, 255]));
         }
         let image = ColorImage::from_rgba_unmultiplied([width, height], &rgba);
-        self.frames.history.push((frame.cycle, Arc::new(image)));
+        self.frames.push(frame.cycle, image);
     }
 
     /// End cycle of the interval or range picked with the scrubber, or `None` when following the latest data.
@@ -311,26 +284,19 @@ impl ArchesApp {
             let selection = &mut self.selection;
             ui.horizontal(|ui| {
                 selection.playback_controls(ui, run.units.intervals.len());
-                progress_scrubber(ui, run, selection);
+                progress_scrubber(ui, run, selection, self.pixel_span);
             });
         }
     }
 
-    fn side_panel(&self, ui: &mut Ui) {
+    fn side_panel(&mut self, ui: &mut Ui) {
         ui.heading("Framebuffer");
-        let frames = &self.frames;
-        match (&frames.texture, frames.shown) {
-            (Some(texture), Some(i)) => {
-                ui.add(egui::Image::new(texture).shrink_to_fit());
-                let latest = if i + 1 == frames.history.len() { "" } else { " (scrubbed back)" };
-                ui.label(format!("snapshot at cycle {}{latest}", si(frames.history[i].0 as f64)));
-            }
-            _ if !frames.history.is_empty() => {
-                ui.label("no frame yet at the selected cycle");
-            }
-            _ => {
-                ui.label("no frame yet (every live-frame-interval logging intervals)");
-            }
+        let pixel = self.frames.ui(ui);
+        self.pixel_span = pixel.hovered;
+        if let (Some((_, end)), Some(run)) = (pixel.clicked, &self.run) {
+            let history = &run.units;
+            let extend = ui.input(|i| i.modifiers.shift);
+            self.selection.pick(history.index_at(end as f64), history.intervals.len(), extend);
         }
 
         let Some(run) = &self.run else {
@@ -583,7 +549,8 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// Threads-launched progress bar spanning the run so far in cycles, doubling as a
 /// scrubber: click or drag to pick the interval the Units, Architecture and Charts tabs show.
-fn progress_scrubber(ui: &mut Ui, run: &Run, selection: &mut Selection) {
+/// `pixel_span`: cycles in which the hovered framebuffer pixel was first written, marked on the bar.
+fn progress_scrubber(ui: &mut Ui, run: &Run, selection: &mut Selection, pixel_span: Option<(u64, u64)>) {
     let history = &run.units;
     let intervals = &history.intervals;
     let n = intervals.len();
@@ -620,6 +587,13 @@ fn progress_scrubber(ui: &mut Ui, run: &Run, selection: &mut Selection) {
         painter.vline(x, rect.y_range(), egui::Stroke::new(1.5, color));
         let top = rect.top();
         painter.add(egui::Shape::convex_polygon(vec![egui::pos2(x - 5.0, top), egui::pos2(x + 5.0, top), egui::pos2(x, top + 6.0)], color, egui::Stroke::NONE));
+    }
+
+    if let Some((start, end)) = pixel_span {
+        let x1 = to_x(end as f64);
+        let x0 = to_x(start as f64).min(x1 - 2.0);
+        let band = egui::Rect::from_x_y_ranges(x0..=x1, rect.bottom() - 5.0..=rect.bottom());
+        painter.rect_filled(band, 0.0, Color32::from_rgb(230, 40, 200));
     }
 
     let mut text = match run.done {

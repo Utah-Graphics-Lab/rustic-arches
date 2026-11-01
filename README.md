@@ -33,6 +33,12 @@ The bar under the status line spans the run in cycles. Click or drag it to pick 
 - **Keys**: ←/→ step one interval (shift extends the range), Home goes to the first interval, End back to live, Space plays or pauses.
 - **Playback**: ⏵ steps through the run at the speed beside it (intervals per second, drag to change), starting over from the first interval if the view was at the end. It stops at the latest interval and follows a live run from there.
 
+### Framebuffer
+
+The panel on the left shows the latest snapshot up to the selection. Hover a pixel to see its color and the cycles in which it was first written and last changed (to the resolution of `--live-frame-interval`); the first-write window is also marked on the scrubber, and clicking the pixel moves the selection there. **Highlight changes** marks the pixels that changed since the previous snapshot.
+
+Snapshots are stored as the pixels that changed since the one before, with a full copy whenever those changes add up to a whole image. Past 256 MB, snapshots are thinned evenly across the run, keeping the first and latest; the per-pixel write history still covers every snapshot received.
+
 `--tab charts|units|architecture|summary` picks the tab to open at startup.
 
 Then run Arches from the `live-stream` branch. It connects automatically, and if the visualizer isn't running it continues without it.

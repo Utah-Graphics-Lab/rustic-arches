@@ -1,5 +1,6 @@
 mod app;
 mod diagram;
+mod frames;
 mod heatmap;
 mod memory_chart;
 mod model;

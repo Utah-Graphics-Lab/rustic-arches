@@ -15,8 +15,8 @@
 - [ ] Outlier units: highlight TMs/TPs far from the chip average for the current metric
 
 ## Framebuffer
-- [ ] Pixel-level linking: hover a pixel to see when it was written; "changed since previous snapshot" overlay
-- [ ] Bounded memory: cap the snapshot history, keep only every Nth old snapshot, or compress stored images
+- [x] Pixel-level linking: hover a pixel to see when it was written; "changed since previous snapshot" overlay
+- [x] Bounded memory: cap the snapshot history, keep only every Nth old snapshot, or compress stored images
 
 ## Export and workflow
 - [ ] CSV/JSON export of the time series or of one interval's per-unit data
