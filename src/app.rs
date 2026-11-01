@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, ColorImage, Key, KeyboardShortcut, Modifiers, RichText, Ui};
 use egui_plot::{Legend, Line, Plot, PlotPoints, VLine};
@@ -18,6 +18,13 @@ const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O)
 const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
 /// Delay per logging interval when "Animate replays" is on.
 const REPLAY_PACE: Duration = Duration::from_millis(20);
+
+/// A live run finished or its stream dropped, to tell the user about when they are not looking.
+struct Alert {
+    title: String,
+    body: String,
+    critical: bool,
+}
 
 enum Status {
     Starting,
@@ -55,6 +62,11 @@ pub struct ArchesApp {
     /// Result of the last save, shown in the status bar.
     save_note: Option<(bool, String)>,
     animate_replays: bool,
+    /// Desktop notification and taskbar flash when a live run ends while the window is in the background.
+    notify: bool,
+    alerts: Vec<Alert>,
+    /// When the latest STATS arrived, to count the time remaining down between intervals.
+    stats_at: Option<Instant>,
     tab: Tab,
     units_view: UnitsView,
     diagram_view: DiagramView,
@@ -84,6 +96,9 @@ impl ArchesApp {
             messages: Vec::new(),
             save_note: None,
             animate_replays: false,
+            notify: true,
+            alerts: Vec::new(),
+            stats_at: None,
             tab,
             units_view: UnitsView::default(),
             diagram_view: DiagramView::default(),
@@ -142,6 +157,25 @@ impl ArchesApp {
         Some((recording.temporary, name))
     }
 
+    /// Logs each pending alert and, if the window is in the background, flashes it and shows a desktop notification.
+    fn send_alerts(&mut self, ctx: &egui::Context) {
+        let background = !ctx.input(|i| i.focused);
+        for alert in std::mem::take(&mut self.alerts) {
+            self.note(format!("{}: {}", alert.title, alert.body));
+            if !self.notify || !background {
+                continue;
+            }
+            let attention = if alert.critical { egui::UserAttentionType::Critical } else { egui::UserAttentionType::Informational };
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(attention));
+            // showing a notification can block on the system's notification service
+            std::thread::spawn(move || {
+                if let Err(e) = notify_rust::Notification::new().appname("Rustic Arches").summary(&alert.title).body(&alert.body).show() {
+                    eprintln!("could not show a notification: {e}");
+                }
+            });
+        }
+    }
+
     fn note(&mut self, message: String) {
         const KEEP: usize = 50;
         self.messages.push(message);
@@ -183,11 +217,21 @@ impl ArchesApp {
                 _ if !active => {} // a replaced source still draining
                 Event::Disconnected(reason) => {
                     let is_file = matches!(self.source, Some(Source::File { .. }));
+                    let finished = self.run.as_ref().is_some_and(|r| r.done.is_some());
+                    if !is_file && !finished {
+                        let why = reason.clone().unwrap_or_else(|| "the stream ended before the run finished".to_owned());
+                        let body = match &self.run {
+                            Some(run) => format!("{} at cycle {}: {why}", run_name(run), si(run.cycle() as f64)),
+                            None => why,
+                        };
+                        self.alerts.push(Alert { title: "Arches stream dropped".to_owned(), body, critical: true });
+                    }
                     let text = match (reason, is_file) {
                         (Some(reason), true) => format!("could not read the whole file: {reason}"),
                         (Some(reason), false) => format!("disconnected: {reason}"),
                         (None, true) => "loaded from file".to_owned(),
-                        (None, false) => "stream ended".to_owned(),
+                        (None, false) if finished => "run finished".to_owned(),
+                        (None, false) => "stream ended before the run finished".to_owned(),
                     };
                     self.note(text.clone());
                     self.status = Status::Disconnected(text);
@@ -206,12 +250,25 @@ impl ArchesApp {
                 self.frames = Frames::default();
             }
             Message::Stats(stats) => match &mut self.run {
-                Some(run) => run.ingest(*stats),
+                Some(run) => {
+                    run.ingest(*stats);
+                    self.stats_at = Some(Instant::now());
+                }
                 None => self.note("STATS before HELLO, ignored".to_owned()),
             },
             Message::Frame(frame) => self.add_frame(frame),
             Message::Done(done) => {
                 if let Some(run) = &mut self.run {
+                    if matches!(self.source, Some(Source::Live { .. })) {
+                        let body = format!(
+                            "{}: {} cycles, frame time {:.3} ms, {} wall time",
+                            run_name(run),
+                            si(done.cycles as f64),
+                            done.frame_time_s * 1e3,
+                            duration(done.wall_time_s)
+                        );
+                        self.alerts.push(Alert { title: "Arches run finished".to_owned(), body, critical: false });
+                    }
                     run.done = Some(done);
                 }
             }
@@ -276,6 +333,18 @@ impl ArchesApp {
                 ui.label(format!("cycle {}", si(run.cycle() as f64)));
                 if let Some(rate) = run.sim_rate_khz.last() {
                     ui.label(format!("{rate:.1} kHz simulated"));
+                }
+                // only while the stream is up: a dropped run will not finish
+                if let (Status::Connected(_), Some(Source::Live { .. }), Some(estimate), Some(at)) = (&self.status, &self.source, run.estimate(), self.stats_at) {
+                    // counts down between intervals; the estimate itself only moves when one arrives
+                    let left = estimate.seconds_left - at.elapsed().as_secs_f64();
+                    ui.separator();
+                    ui.label(format!("≈ {} left", duration(left))).on_hover_text(format!(
+                        "About {} more cycles, ending near cycle {}. Extrapolated from the thread launch rate and simulation speed over the last few intervals, including the threads still running after the last pixel is launched.",
+                        si(estimate.cycles_left),
+                        si(run.cycle() as f64 + estimate.cycles_left)
+                    ));
+                    ui.ctx().request_repaint_after(Duration::from_secs(1));
                 }
             }
         });
@@ -467,6 +536,7 @@ impl eframe::App for ArchesApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_events();
+        self.send_alerts(&ctx);
 
         // before the views read the selection this frame
         if let Some(run) = &self.run {
@@ -489,6 +559,8 @@ impl eframe::App for ArchesApp {
                     open |= ui.add(egui::Button::new("Open recording…").shortcut_text(ui.ctx().format_shortcut(&OPEN))).clicked();
                     save |= ui.add_enabled(can_save, egui::Button::new("Save run as…").shortcut_text(ui.ctx().format_shortcut(&SAVE))).clicked();
                     ui.separator();
+                    ui.checkbox(&mut self.notify, "Notify when a live run ends")
+                        .on_hover_text("When the window is in the background: a desktop notification and a taskbar flash when a run finishes or its stream drops");
                     ui.checkbox(&mut self.animate_replays, "Animate replays")
                         .on_hover_text("Play recordings back one logging interval at a time instead of loading them at once");
                     ui.separator();
@@ -529,6 +601,21 @@ impl eframe::App for ArchesApp {
     fn on_exit(&mut self) {
         // an unsaved live run only exists in a temporary file
         self.feed.discard_recording();
+    }
+}
+
+/// e.g. "TRaX · sponza"
+fn run_name(run: &Run) -> String {
+    format!("{} · {}", run.hello.arch, run.hello.scene)
+}
+
+/// e.g. "45s", "2m 05s", "1h 02m".
+fn duration(seconds: f64) -> String {
+    let s = seconds.max(0.0).round() as u64;
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m {:02}s", s / 60, s % 60),
+        _ => format!("{}h {:02}m", s / 3600, s % 3600 / 60),
     }
 }
 

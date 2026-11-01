@@ -25,5 +25,5 @@
 - [ ] Recent files menu; remember window and tab state between sessions
 
 ## Live session
-- [ ] Alerts when a run finishes or the stream drops
-- [ ] Time remaining estimate from launch rate and simulation speed
+- [x] Alerts when a run finishes or the stream drops
+- [x] Time remaining estimate from launch rate and simulation speed

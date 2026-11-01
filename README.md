@@ -39,6 +39,12 @@ The panel on the left shows the latest snapshot up to the selection. Hover a pix
 
 Snapshots are stored as the pixels that changed since the one before, with a full copy whenever those changes add up to a whole image. Past 256 MB, snapshots are thinned evenly across the run, keeping the first and latest; the per-pixel write history still covers every snapshot received.
 
+### Live runs
+
+While a live run streams, the status bar shows an estimate of the time left. It extrapolates the thread launch rate and the simulation speed over the last 10 intervals to the point where every hardware thread has fetched once past the last pixel, which is when the run ends, so the threads still finishing after the last launch are included. Hover it for the cycles left.
+
+When a live run finishes, or its stream drops before DONE, the window flashes in the taskbar and shows a desktop notification if it is in the background. Turn this off with **File ▸ Notify when a live run ends**. Both events are also written to the Log.
+
 `--tab charts|units|architecture|summary` picks the tab to open at startup.
 
 Then run Arches from the `live-stream` branch. It connects automatically, and if the visualizer isn't running it continues without it.

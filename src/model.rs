@@ -6,6 +6,8 @@ use crate::protocol::{CacheConfig, CacheLog, Done, Hello, Stats};
 use crate::units::{ChipLog, UnitHistory};
 
 pub const CACHE_LEVELS: [&str; 3] = ["L1d$", "L2$", "L3$"];
+/// Intervals the time remaining estimate extrapolates from.
+const ESTIMATE_WINDOW: usize = 10;
 
 #[derive(Default)]
 pub struct Series(pub Vec<PlotPoint>);
@@ -42,6 +44,8 @@ pub struct Run {
     pub mrays_per_s: Series,
     pub sim_rate_khz: Series,
     pub progress: Series,
+    /// `(cycle, wall_time_s, threads_launched)` at the end of each interval, for the time remaining estimate.
+    pub launches: Vec<(u64, f64, u64)>,
 
     /// Cumulative per instruction type counters.
     pub issued: Vec<u64>,
@@ -49,6 +53,14 @@ pub struct Run {
     pub data_stalls: Vec<u64>,
     pub totals: Totals,
     pub units: UnitHistory,
+}
+
+/// How much of a run is left, extrapolated from its recent intervals.
+#[derive(Debug, PartialEq)]
+pub struct Estimate {
+    pub cycles_left: f64,
+    /// Wall time left, as of the latest interval.
+    pub seconds_left: f64,
 }
 
 #[derive(Default)]
@@ -97,6 +109,7 @@ impl Run {
             self.sim_rate_khz.push(x, stats.cycle as f64 / stats.wall_time_s / 1e3);
         }
         self.progress.push(x, percent(stats.threads_launched as f64, self.pixels() as f64));
+        self.launches.push((stats.cycle, stats.wall_time_s, stats.threads_launched));
 
         add_into(&mut self.issued, &stats.tp.issued);
         add_into(&mut self.resource_stalls, &stats.tp.resource_stalls);
@@ -129,6 +142,30 @@ impl Run {
             return 1.0;
         }
         self.progress.last().map_or(0.0, |p| (p / 100.0).clamp(0.0, 1.0) as f32)
+    }
+
+    /// Cycles and wall time left, from the launch rate and simulation speed over the last few intervals.
+    /// `None` once the run is done, or while there is too little to go on.
+    pub fn estimate(&self) -> Option<Estimate> {
+        let n = self.launches.len();
+        if self.done.is_some() || n < 2 {
+            return None;
+        }
+        let (c0, w0, l0) = self.launches[n.saturating_sub(ESTIMATE_WINDOW + 1)];
+        let (c1, w1, l1) = self.launches[n - 1];
+        // `threads_launched` counts thread fetches. Every hardware thread fetches once more than the
+        // pixels it renders and finds none left, so the run ends when the count reaches pixels plus
+        // hardware threads; those last fetches come as the final threads finish, so the estimate
+        // covers draining the threads still in flight, not just launching the last pixel.
+        let h = &self.hello;
+        let target = (self.pixels() + h.num_tms as u64 * h.num_tps as u64 * h.num_threads as u64) as f64;
+        let rate = l1.saturating_sub(l0) as f64 / c1.saturating_sub(c0) as f64;
+        let speed = c1.saturating_sub(c0) as f64 / (w1 - w0);
+        if !(rate > 0.0 && speed > 0.0 && speed.is_finite()) || l1 as f64 >= target {
+            return None;
+        }
+        let cycles_left = (target - l1 as f64) / rate;
+        Some(Estimate { cycles_left, seconds_left: cycles_left / speed })
     }
 
     /// Instruction types sorted by cumulative issue count, largest first, zeros dropped.
@@ -204,5 +241,28 @@ mod tests {
         assert_eq!(run.launch_progress(), 0.25);
         // L2 had no accesses, so no hit rate point is recorded rather than NaN
         assert!(run.hit_rate[1].0.is_empty());
+    }
+
+    #[test]
+    fn estimates_time_left_from_recent_intervals() {
+        // 100 pixels and 10 hardware threads: the run ends at 110 fetches
+        let hello = Hello { framebuffer_width: 10, framebuffer_height: 10, num_tms: 1, num_tps: 5, num_threads: 2, ..Default::default() };
+        let mut run = Run::new(hello);
+        // a slow start that falls outside the window, then 1 fetch per 100 cycles at 1000 cycles/s
+        run.ingest(Stats { cycle: 1000, threads_launched: 10, wall_time_s: 50.0, ..Default::default() });
+        assert_eq!(run.estimate(), None, "one interval is too little to go on");
+        for i in 1..=ESTIMATE_WINDOW as u64 + 1 {
+            run.ingest(Stats { cycle: 1000 + i * 1000, threads_launched: 10 + i * 10, wall_time_s: 50.0 + i as f64, ..Default::default() });
+        }
+        assert_eq!(run.estimate(), None, "120 fetches is past the 110 that end the run, but no DONE yet");
+
+        let mut run = Run::new(run.hello.clone());
+        for i in 0..=ESTIMATE_WINDOW as u64 {
+            run.ingest(Stats { cycle: i * 1000, threads_launched: 10 + i * 5, wall_time_s: i as f64, ..Default::default() });
+        }
+        // 60 fetches so far at 5 per 1000 cycles: 50 to go is 10000 cycles, 10 s at 1000 cycles/s
+        assert_eq!(run.estimate(), Some(Estimate { cycles_left: 10_000.0, seconds_left: 10.0 }));
+        run.done = Some(Done::default());
+        assert_eq!(run.estimate(), None);
     }
 }
