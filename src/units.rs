@@ -1,5 +1,7 @@
 //! Per-unit history and the metrics the heatmaps can show.
 
+use std::ops::RangeInclusive;
+
 use crate::protocol::{CacheConfig, Hello, UnitCacheLogs, UnitLogs};
 
 /// One logging interval of per-unit counters.
@@ -22,13 +24,34 @@ pub struct ChipLog {
     pub dram_bytes_written: u64,
 }
 
-/// Counters for the whole run so far, per unit.
+/// Counters summed over several intervals (the whole run so far, or a range), per unit.
 #[derive(Default)]
 pub struct UnitTotals {
     pub cycles: u64,
     pub logs: UnitLogs,
     pub tp_issued: Vec<u64>,
     pub chip: ChipLog,
+}
+
+impl UnitTotals {
+    fn add(&mut self, cycles: u64, logs: &UnitLogs, tp_issued: impl ExactSizeIterator<Item = u64>, chip: &ChipLog) {
+        self.cycles += cycles;
+        for (total, delta) in [(&mut self.logs.l1d, &logs.l1d), (&mut self.logs.l2, &logs.l2), (&mut self.logs.l3, &logs.l3)] {
+            add_cache(total, delta);
+        }
+        add(&mut self.logs.dram.bytes_read, &logs.dram.bytes_read);
+        add(&mut self.logs.dram.loads, &logs.dram.loads);
+        add(&mut self.logs.dram.stores, &logs.dram.stores);
+        add(&mut self.logs.rtc.rays, &logs.rtc.rays);
+        add_iter(&mut self.tp_issued, tp_issued);
+        add(&mut self.chip.issued, &chip.issued);
+        self.chip.texture_loads += chip.texture_loads;
+        self.chip.dram_bytes_written += chip.dram_bytes_written;
+    }
+
+    pub fn sample(&self) -> Option<Sample<'_>> {
+        (self.cycles > 0).then(|| Sample { cycles: self.cycles, logs: &self.logs, tp: Tp::Wide(&self.tp_issued), chip: &self.chip })
+    }
 }
 
 #[derive(Default)]
@@ -39,19 +62,7 @@ pub struct UnitHistory {
 
 impl UnitHistory {
     pub fn push(&mut self, cycle: u64, cycles: u64, logs: UnitLogs, tp_issued: &[u64], chip: ChipLog) {
-        let totals = &mut self.totals;
-        totals.cycles += cycles;
-        for (total, delta) in [(&mut totals.logs.l1d, &logs.l1d), (&mut totals.logs.l2, &logs.l2), (&mut totals.logs.l3, &logs.l3)] {
-            add_cache(total, delta);
-        }
-        add(&mut totals.logs.dram.bytes_read, &logs.dram.bytes_read);
-        add(&mut totals.logs.dram.loads, &logs.dram.loads);
-        add(&mut totals.logs.dram.stores, &logs.dram.stores);
-        add(&mut totals.logs.rtc.rays, &logs.rtc.rays);
-        add(&mut totals.tp_issued, tp_issued);
-        add(&mut totals.chip.issued, &chip.issued);
-        totals.chip.texture_loads += chip.texture_loads;
-        totals.chip.dram_bytes_written += chip.dram_bytes_written;
+        self.totals.add(cycles, &logs, tp_issued.iter().copied(), &chip);
 
         let tp_issued = tp_issued.iter().map(|&v| v.min(u32::MAX as u64) as u32).collect();
         self.intervals.push(UnitInterval { cycle, cycles, logs, tp_issued, chip });
@@ -62,7 +73,21 @@ impl UnitHistory {
     }
 
     pub fn whole_run(&self) -> Option<Sample<'_>> {
-        (self.totals.cycles > 0).then(|| Sample { cycles: self.totals.cycles, logs: &self.totals.logs, tp: Tp::Wide(&self.totals.tp_issued), chip: &self.totals.chip })
+        self.totals.sample()
+    }
+
+    /// Counters summed over a range of intervals.
+    pub fn sum(&self, range: RangeInclusive<usize>) -> UnitTotals {
+        let mut totals = UnitTotals::default();
+        for i in &self.intervals[range] {
+            totals.add(i.cycles, &i.logs, i.tp_issued.iter().map(|&v| v as u64), &i.chip);
+        }
+        totals
+    }
+
+    /// Index of the interval covering `cycle`: the first one ending at or after it.
+    pub fn index_at(&self, cycle: f64) -> usize {
+        self.intervals.partition_point(|i| (i.cycle as f64) < cycle).min(self.intervals.len().saturating_sub(1))
     }
 }
 
@@ -325,6 +350,10 @@ fn at(values: &[u64], i: usize) -> f64 {
 }
 
 fn add(total: &mut Vec<u64>, delta: &[u64]) {
+    add_iter(total, delta.iter().copied());
+}
+
+fn add_iter(total: &mut Vec<u64>, delta: impl ExactSizeIterator<Item = u64>) {
     if total.len() < delta.len() {
         total.resize(delta.len(), 0);
     }
@@ -379,6 +408,9 @@ mod tests {
         }
         let whole = history.whole_run().unwrap();
         assert_eq!(whole.cycles, 200);
+        let range = history.sum(1..=1);
+        assert_eq!(Metric::L1dBandwidth.values(&range.sample().unwrap(), &hello), [Some(2.0), Some(1.0)]);
+        assert_eq!(range.tp_issued, [10, 20, 30, 40]);
         assert_eq!(Metric::L1dBandwidth.values(&whole, &hello), [Some(2.0), Some(1.0)]);
         assert_eq!(Metric::TpIpc.values(&whole, &hello)[3], Some(0.4));
     }

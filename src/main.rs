@@ -5,6 +5,7 @@ mod memory_chart;
 mod model;
 mod net;
 mod protocol;
+mod selection;
 mod units;
 mod units_view;
 

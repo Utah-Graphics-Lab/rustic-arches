@@ -1,10 +1,10 @@
 # TODO
 
 ## Scrubbing and playback
-- [ ] Play/pause through history: advance the selection automatically at an adjustable speed
-- [ ] Keyboard stepping: ←/→ one interval, Home/End to the start / back to live
-- [ ] Range selection: shift-drag on the scrubber to aggregate per-unit counters over a span of intervals ("Whole run" becomes a special case)
-- [ ] Click a chart to select: clicking a point in a Charts plot moves the scrubber there
+- [x] Play/pause through history: advance the selection automatically at an adjustable speed
+- [x] Keyboard stepping: ←/→ one interval, Home/End to the start / back to live
+- [x] Range selection: shift-drag on the scrubber to aggregate per-unit counters over a span of intervals ("Whole run" becomes a special case)
+- [x] Click a chart to select: clicking a point in a Charts plot moves the scrubber there
 
 ## Summary and analysis
 - [x] Memory chart for the run summary, laid out and colored like Nsight Compute's ([reference](docs/memory-chart-example.png))

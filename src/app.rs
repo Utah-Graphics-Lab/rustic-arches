@@ -11,7 +11,8 @@ use crate::net::{self, Event, Feed, Tagged};
 use crate::protocol::{Frame, Message};
 use crate::diagram::DiagramView;
 use crate::memory_chart;
-use crate::units_view::{Selection, UnitsView};
+use crate::selection::Selection;
+use crate::units_view::UnitsView;
 
 const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
 const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
@@ -256,14 +257,13 @@ impl ArchesApp {
         self.frames.history.push((frame.cycle, Arc::new(image)));
     }
 
-    /// End cycle of the interval picked with the scrubber, or `None` when following the latest data.
+    /// End cycle of the interval or range picked with the scrubber, or `None` when following the latest data.
     fn selected_cycle(&self) -> Option<u64> {
         let run = self.run.as_ref()?;
-        let selection = &self.selection;
-        if selection.follow || selection.whole_run {
+        if self.selection.follow {
             return None;
         }
-        run.units.intervals.get(selection.selected).map(|i| i.cycle)
+        self.selection.cycles(&run.units).map(|(_, end)| end)
     }
 
     fn top_bar(&mut self, ui: &mut Ui) {
@@ -308,7 +308,11 @@ impl ArchesApp {
         });
 
         if let Some(run) = &self.run {
-            progress_scrubber(ui, run, &mut self.selection);
+            let selection = &mut self.selection;
+            ui.horizontal(|ui| {
+                selection.playback_controls(ui, run.units.intervals.len());
+                progress_scrubber(ui, run, selection);
+            });
         }
     }
 
@@ -439,12 +443,18 @@ impl ArchesApp {
 
         match self.tab {
             Tab::Charts => {
-                self.selection.update(run.units.intervals.len());
-                let marker = match run.units.intervals.get(self.selection.selected) {
-                    Some(interval) if !self.selection.whole_run => Some(interval.cycle as f64),
-                    _ => None,
+                let history = &run.units;
+                self.selection.update(history);
+                // a single interval is marked at its end, a range at both ends
+                let markers: Vec<f64> = match (self.selection.cycles(history), self.selection.range()) {
+                    (Some((start, end)), Some(_)) => vec![start as f64, end as f64],
+                    (Some((_, end)), None) => vec![end as f64],
+                    (None, _) => Vec::new(),
                 };
-                Self::charts(ui, run, marker);
+                if let Some(cycle) = Self::charts(ui, run, &markers) {
+                    let extend = ui.input(|i| i.modifiers.shift);
+                    self.selection.pick(history.index_at(cycle), history.intervals.len(), extend);
+                }
             }
             Tab::Units => {
                 egui::ScrollArea::vertical().show(ui, |ui| self.units_view.show(ui, run, &mut self.selection));
@@ -454,34 +464,36 @@ impl ArchesApp {
         }
     }
 
-    /// `marker`: cycle of the selected interval, drawn as a vertical line.
-    fn charts(ui: &mut Ui, run: &Run, marker: Option<f64>) {
+    /// `markers`: cycles marking the selection, drawn as vertical lines. Returns the cycle clicked in a chart.
+    fn charts(ui: &mut Ui, run: &Run, markers: &[f64]) -> Option<f64> {
+        let mut clicked = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.columns(2, |cols| {
-                chart(
+                clicked = chart(
                     &mut cols[0],
-                    marker,
+                    markers,
                     "Bandwidth utilization",
                     "% of peak",
                     &[("DRAM", &run.bandwidth_util[0]), ("L3$", &run.bandwidth_util[1]), ("L2$", &run.bandwidth_util[2]), ("L1d$", &run.bandwidth_util[3])],
                 );
-                chart(&mut cols[1], marker, "DRAM read bandwidth", "GB/s", &[("DRAM", &run.dram_gbps)]);
+                clicked = clicked.or(chart(&mut cols[1], markers, "DRAM read bandwidth", "GB/s", &[("DRAM", &run.dram_gbps)]));
 
-                chart(&mut cols[0], marker, "Hit rate", "%", &levels(&run.hit_rate));
-                chart(&mut cols[1], marker, "Half-miss rate", "%", &levels(&run.half_miss_rate));
+                clicked = clicked.or(chart(&mut cols[0], markers, "Hit rate", "%", &levels(&run.hit_rate)));
+                clicked = clicked.or(chart(&mut cols[1], markers, "Half-miss rate", "%", &levels(&run.half_miss_rate)));
 
-                chart(&mut cols[0], marker, "MSHR stalls", "% of bank-cycles", &levels(&run.mshr_stall_rate));
-                chart(&mut cols[1], marker, "Instructions per cycle (chip)", "IPC", &[("IPC", &run.ipc)]);
+                clicked = clicked.or(chart(&mut cols[0], markers, "MSHR stalls", "% of bank-cycles", &levels(&run.mshr_stall_rate)));
+                clicked = clicked.or(chart(&mut cols[1], markers, "Instructions per cycle (chip)", "IPC", &[("IPC", &run.ipc)]));
 
                 if run.hello.has_rt_core != 0 {
-                    chart(&mut cols[0], marker, "Ray throughput", "MRays/s", &[("RT core", &run.mrays_per_s)]);
+                    clicked = clicked.or(chart(&mut cols[0], markers, "Ray throughput", "MRays/s", &[("RT core", &run.mrays_per_s)]));
                 }
-                chart(&mut cols[1], marker, "Simulation speed", "kHz", &[("rate", &run.sim_rate_khz)]);
+                clicked = clicked.or(chart(&mut cols[1], markers, "Simulation speed", "kHz", &[("rate", &run.sim_rate_khz)]));
             });
 
             ui.add_space(8.0);
             instruction_table(ui, run);
         });
+        clicked
     }
 }
 
@@ -489,6 +501,15 @@ impl eframe::App for ArchesApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_events();
+
+        // before the views read the selection this frame
+        if let Some(run) = &self.run {
+            let n = run.units.intervals.len();
+            self.selection.keys(&ctx, n);
+            if self.selection.advance(ctx.input(|i| i.stable_dt).min(0.1), n) {
+                ctx.request_repaint();
+            }
+        }
 
         let can_save = self.source.is_some() && self.run.is_some();
         let mut open = ctx.input_mut(|i| i.consume_shortcut(&OPEN));
@@ -563,9 +584,10 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// Threads-launched progress bar spanning the run so far in cycles, doubling as a
 /// scrubber: click or drag to pick the interval the Units, Architecture and Charts tabs show.
 fn progress_scrubber(ui: &mut Ui, run: &Run, selection: &mut Selection) {
-    let intervals = &run.units.intervals;
+    let history = &run.units;
+    let intervals = &history.intervals;
     let n = intervals.len();
-    selection.update(n);
+    selection.update(history);
 
     let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
     let sense = if n > 0 { egui::Sense::click_and_drag() } else { egui::Sense::hover() };
@@ -574,15 +596,7 @@ fn progress_scrubber(ui: &mut Ui, run: &Run, selection: &mut Selection) {
     let to_x = |cycle: f64| rect.left() + rect.width() * (cycle / end).clamp(0.0, 1.0) as f32;
     let to_cycle = |x: f32| ((x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64 * end;
 
-    if n > 0 {
-        if let Some(pos) = response.interact_pointer_pos() {
-            let cycle = to_cycle(pos.x);
-            // the interval covering `cycle` is the first one ending at or after it
-            selection.selected = intervals.partition_point(|i| (i.cycle as f64) < cycle).min(n - 1);
-            selection.follow = selection.selected == n - 1;
-            selection.whole_run = false;
-        }
-    }
+    selection.pointer(ui, &response, n, |x| history.index_at(to_cycle(x)));
 
     let painter = ui.painter_at(rect);
     let visuals = ui.visuals();
@@ -592,15 +606,20 @@ fn progress_scrubber(ui: &mut Ui, run: &Run, selection: &mut Selection) {
     let filled = egui::Rect::from_x_y_ranges(rect.left()..=rect.left() + rect.width() * run.launch_progress(), rect.y_range());
     painter.rect_filled(filled, visuals.widgets.inactive.corner_radius, visuals.selection.bg_fill);
 
-    let selected = intervals.get(selection.selected).filter(|_| !selection.whole_run);
-    if let Some(interval) = selected {
+    let span = selection.cycles(history);
+    if let Some((start, end)) = span {
         let color = visuals.strong_text_color();
-        let x1 = to_x(interval.cycle as f64);
-        let x0 = to_x(interval.cycle.saturating_sub(interval.cycles) as f64).min(x1 - 2.0);
+        let x1 = to_x(end as f64);
+        let x0 = to_x(start as f64).min(x1 - 2.0);
         painter.rect_filled(egui::Rect::from_x_y_ranges(x0..=x1, rect.y_range()), 0.0, color.gamma_multiply(0.3));
-        painter.vline(x1, rect.y_range(), egui::Stroke::new(1.5, color));
+        if selection.range().is_some() {
+            painter.vline(x0, rect.y_range(), egui::Stroke::new(1.5, color));
+        }
+        // the handle sits on the end that moves
+        let x = intervals.get(selection.selected).map_or(x1, |i| to_x(i.cycle as f64));
+        painter.vline(x, rect.y_range(), egui::Stroke::new(1.5, color));
         let top = rect.top();
-        painter.add(egui::Shape::convex_polygon(vec![egui::pos2(x1 - 5.0, top), egui::pos2(x1 + 5.0, top), egui::pos2(x1, top + 6.0)], color, egui::Stroke::NONE));
+        painter.add(egui::Shape::convex_polygon(vec![egui::pos2(x - 5.0, top), egui::pos2(x + 5.0, top), egui::pos2(x, top + 6.0)], color, egui::Stroke::NONE));
     }
 
     let mut text = match run.done {
@@ -609,20 +628,21 @@ fn progress_scrubber(ui: &mut Ui, run: &Run, selection: &mut Selection) {
     };
     if selection.whole_run {
         text += " · viewing the whole run";
-    } else if let Some(interval) = selected.filter(|_| !selection.follow) {
-        text += &format!(" · viewing cycles {}–{}", si((interval.cycle - interval.cycles) as f64), si(interval.cycle as f64));
+    } else if let Some((start, end)) = span.filter(|_| !selection.follow || selection.range().is_some()) {
+        text += &format!(" · viewing cycles {}–{}", si(start as f64), si(end as f64));
     }
     painter.text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::TextStyle::Button.resolve(ui.style()), visuals.text_color());
 
     if let Some(pos) = response.hover_pos() {
-        let hint = if n > 0 { " · click or drag to view this interval" } else { "" };
+        let hint = if n > 0 { " · click or drag to view this interval, shift-drag for a range · arrow keys step, Space plays" } else { "" };
         response.on_hover_text_at_pointer(format!("cycle {}{hint}", si(to_cycle(pos.x))));
     }
 }
 
-fn chart(ui: &mut Ui, marker: Option<f64>, title: &str, unit: &str, lines: &[(&str, &Series)]) {
+/// Returns the cycle clicked, if the chart was clicked.
+fn chart(ui: &mut Ui, markers: &[f64], title: &str, unit: &str, lines: &[(&str, &Series)]) -> Option<f64> {
     ui.label(RichText::new(title).strong());
-    Plot::new(title)
+    let clicked = Plot::new(title)
         .height(200.0)
         .legend(Legend::default())
         .link_axis("cycles", [true, false])
@@ -637,11 +657,14 @@ fn chart(ui: &mut Ui, marker: Option<f64>, title: &str, unit: &str, lines: &[(&s
             for &(name, series) in lines {
                 plot.line(Line::new(name, PlotPoints::Borrowed(&series.0)).color(series_color(name)));
             }
-            if let Some(cycle) = marker {
-                plot.vline(VLine::new("selected interval", cycle).color(Color32::GRAY));
+            for &cycle in markers {
+                plot.vline(VLine::new("selection", cycle).color(Color32::GRAY));
             }
-        });
+            plot.response().clicked().then(|| plot.pointer_coordinate().map(|p| p.x)).flatten()
+        })
+        .inner;
     ui.add_space(8.0);
+    clicked
 }
 
 /// Fixed color per unit so the same unit reads the same in every chart.

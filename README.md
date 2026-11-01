@@ -25,6 +25,14 @@ Recordings can also be handled from the window:
 
 - **Summary**: a memory chart of the selected interval or the whole run, laid out and colored like Nsight Compute's ([reference](docs/memory-chart-example.png)). Green boxes are the instruction types that touch memory, with how many were issued; navy blocks are the hardware from the topology (L1d$, atomic registers, L2$, crossbar, L3$, DRAM) with cache hit rates. Every link is colored by % of peak bandwidth on the scale at the right, where markers show each link's value; idle links are black.
 
+### Scrubbing and playback
+
+The bar under the status line spans the run in cycles. Click or drag it to pick the logging interval the Units, Architecture and Summary tabs show and the Charts tab marks; the framebuffer shows the latest snapshot up to it. Clicking a chart, or a column of the Units timeline, picks that interval too.
+
+- **Ranges**: shift-drag on the scrubber or the Units timeline, or shift-click there or on a chart, to sum the per-unit counters over a span of intervals. **Whole run** is the range of every interval so far.
+- **Keys**: ←/→ step one interval (shift extends the range), Home goes to the first interval, End back to live, Space plays or pauses.
+- **Playback**: ⏵ steps through the run at the speed beside it (intervals per second, drag to change), starting over from the first interval if the view was at the end. It stops at the latest interval and follows a live run from there.
+
 `--tab charts|units|architecture|summary` picks the tab to open at startup.
 
 Then run Arches from the `live-stream` branch. It connects automatically, and if the visualizer isn't running it continues without it.

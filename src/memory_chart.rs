@@ -11,7 +11,7 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Str
 use crate::model::Run;
 use crate::protocol::Hello;
 use crate::units::{self, Sample};
-use crate::units_view::Selection;
+use crate::selection::Selection;
 
 const BACKGROUND: Color32 = Color32::from_rgb(0x1e, 0x1e, 0x1e);
 const PANEL: Color32 = Color32::from_rgb(0x2a, 0x2a, 0x2a);
@@ -260,7 +260,7 @@ pub fn show(ui: &mut Ui, run: &Run, selection: &mut Selection) {
         ui.label("No per-unit data yet. The memory chart needs an Arches build from the live-stream branch that streams per-unit counters.");
         return;
     }
-    selection.update(history.intervals.len());
+    selection.update(history);
     ui.horizontal(|ui| selection.controls(ui, history));
     let Some(sample) = selection.sample(history) else { return };
     ui.small(format!(

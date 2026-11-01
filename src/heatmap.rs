@@ -1,5 +1,7 @@
 //! Heatmap drawing: a cell grid for the chip snapshot and a texture-backed timeline.
 
+use std::ops::RangeInclusive;
+
 use eframe::egui::{self, Color32, ColorImage, Rect, Response, Sense, Stroke, TextureHandle, TextureOptions, Ui, pos2, vec2};
 
 /// Sequential blue ramp, darkest first (steps 700 → 100 of the reference palette).
@@ -81,8 +83,6 @@ pub struct TimelineResponse {
     pub response: Response,
     /// `(row, column)` under the pointer.
     pub hovered: Option<(usize, usize)>,
-    /// Column clicked or dragged to.
-    pub picked: Option<usize>,
 }
 
 impl Timeline {
@@ -95,7 +95,7 @@ impl Timeline {
         rows: usize,
         cols: usize,
         range: (f32, f32),
-        marker: Option<usize>,
+        marker: Option<RangeInclusive<usize>>,
         mut column: impl FnMut(usize) -> Vec<Option<f32>>,
     ) -> TimelineResponse {
         let dark = ui.visuals().dark_mode;
@@ -140,14 +140,23 @@ impl Timeline {
             (r, c)
         };
 
-        if let Some(col) = marker {
-            let x = rect.min.x + (col as f32 + 0.5) * col_width;
-            painter.line_segment([pos2(x, rect.min.y), pos2(x, rect.max.y)], Stroke::new(2.0, ui.visuals().strong_text_color()));
+        if let Some(cols) = marker {
+            let color = ui.visuals().strong_text_color();
+            if cols.start() == cols.end() {
+                let x = rect.min.x + (*cols.start() as f32 + 0.5) * col_width;
+                painter.line_segment([pos2(x, rect.min.y), pos2(x, rect.max.y)], Stroke::new(2.0, color));
+            } else {
+                let x0 = rect.min.x + *cols.start() as f32 * col_width;
+                let x1 = rect.min.x + (*cols.end() + 1) as f32 * col_width;
+                let span = Rect::from_x_y_ranges(x0..=x1, rect.y_range());
+                // light enough that the heatmap colors under it still read
+                painter.rect_filled(span, 0.0, color.gamma_multiply(0.06));
+                painter.rect_stroke(span, 0.0, Stroke::new(2.0, color), egui::StrokeKind::Inside);
+            }
         }
 
         let hovered = response.hover_pos().filter(|p| rect.contains(*p)).map(to_cell);
-        let picked = (response.clicked() || response.dragged()).then(|| response.interact_pointer_pos().map(|p| to_cell(p).1)).flatten();
-        TimelineResponse { response, hovered, picked }
+        TimelineResponse { response, hovered }
     }
 }
 

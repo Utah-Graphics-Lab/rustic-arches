@@ -7,60 +7,8 @@ use eframe::egui::{self, RichText, Ui};
 use crate::app::si;
 use crate::heatmap::{self, Timeline, format_value};
 use crate::model::Run;
-use crate::units::{self, Kind, Metric, Sample, UnitHistory};
-
-/// Which interval the per-unit views show. Shared by the Units and Architecture tabs.
-pub struct Selection {
-    pub whole_run: bool,
-    pub selected: usize,
-    pub follow: bool,
-}
-
-impl Default for Selection {
-    fn default() -> Self {
-        Self { whole_run: false, selected: 0, follow: true }
-    }
-}
-
-impl Selection {
-    /// Clamps to the available intervals and follows the latest one when asked to.
-    pub fn update(&mut self, n: usize) {
-        if n > 0 && (self.follow || self.selected >= n) {
-            self.selected = n - 1;
-        }
-    }
-
-    pub fn sample<'a>(&self, history: &'a UnitHistory) -> Option<Sample<'a>> {
-        if self.whole_run { history.whole_run() } else { history.sample(self.selected) }
-    }
-
-    /// Interval / whole run toggle, scrubber and follow checkbox.
-    pub fn controls(&mut self, ui: &mut Ui, history: &UnitHistory) {
-        let n = history.intervals.len();
-        if n == 0 {
-            return;
-        }
-        ui.selectable_value(&mut self.whole_run, false, "Interval");
-        ui.selectable_value(&mut self.whole_run, true, "Whole run");
-        if !self.whole_run {
-            ui.separator();
-            let slider = ui.add(egui::Slider::new(&mut self.selected, 0..=n - 1).show_value(false));
-            if slider.changed() {
-                self.follow = self.selected == n - 1;
-            }
-            ui.checkbox(&mut self.follow, "Follow live");
-            let interval = &history.intervals[self.selected];
-            ui.label(format!("cycles {}–{}", si((interval.cycle - interval.cycles) as f64), si(interval.cycle as f64)));
-        }
-    }
-
-    pub fn describe(&self, history: &UnitHistory) -> String {
-        match history.intervals.get(self.selected) {
-            Some(interval) if !self.whole_run => format!("interval ending at cycle {}", si(interval.cycle as f64)),
-            _ => "whole run".to_owned(),
-        }
-    }
-}
+use crate::selection::Selection;
+use crate::units::{self, Kind, Metric};
 
 pub struct UnitsView {
     metric: Metric,
@@ -85,7 +33,7 @@ impl UnitsView {
         if !self.metric.available(hello) {
             self.metric = Metric::TpIpc;
         }
-        selection.update(n);
+        selection.update(history);
 
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("unit-metric").selected_text(self.metric.label()).width(260.0).show_ui(ui, |ui| {
@@ -133,13 +81,13 @@ impl UnitsView {
         ui.add_space(12.0);
         ui.label(RichText::new(format!("{} over time", metric.label())).strong());
         ui.small(match kind {
-            Kind::Tp => "one row per TM (average of its TPs), one column per logging interval · click to select an interval",
-            _ => "one row per unit, one column per logging interval · click to select an interval",
+            Kind::Tp => "one row per TM (average of its TPs), one column per logging interval · click to select an interval, shift-click or shift-drag for a range",
+            _ => "one row per unit, one column per logging interval · click to select an interval, shift-click or shift-drag for a range",
         });
         let timeline_rows = metric.row_values(&history.sample(0).expect("n > 0"), hello).len();
         let mut hasher = std::hash::DefaultHasher::new();
         metric.hash(&mut hasher);
-        let marker = (!selection.whole_run).then_some(selection.selected);
+        let marker = selection.intervals();
         let timeline = self.timeline.show(ui, hasher.finish(), timeline_rows, n, range, marker, |i| {
             history.sample(i).map(|s| metric.row_values(&s, hello)).unwrap_or_default()
         });
@@ -150,11 +98,8 @@ impl UnitsView {
             });
         });
 
-        if let Some(col) = timeline.picked {
-            selection.selected = col;
-            selection.follow = col == n - 1;
-            selection.whole_run = false;
-        }
+        let rect = timeline.response.rect;
+        selection.pointer(ui, &timeline.response, n, |x| ((x - rect.left()) / rect.width() * n as f32).clamp(0.0, (n - 1) as f32) as usize);
         if let Some((row, col)) = timeline.hovered {
             let value = history.sample(col).and_then(|s| metric.row_values(&s, hello).get(row).copied().flatten());
             let cycle = history.intervals[col].cycle;

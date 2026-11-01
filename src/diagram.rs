@@ -18,7 +18,8 @@ use crate::units::{self, Kind, Metric};
 
 /// A block's overlay: its metric, one value per unit, and the color scale.
 type Overlaid = Option<(Metric, Vec<Option<f32>>, (f32, f32))>;
-use crate::units_view::{Selection, value_text};
+use crate::selection::Selection;
+use crate::units_view::value_text;
 
 const PAD: f32 = 8.0;
 const GAP_X: f32 = 18.0;
@@ -468,7 +469,7 @@ impl DiagramView {
             return;
         }
         let history = &run.units;
-        selection.update(history.intervals.len());
+        selection.update(history);
 
         ui.horizontal(|ui| {
             ui.label("Color by");
