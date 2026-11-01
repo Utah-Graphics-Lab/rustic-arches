@@ -92,7 +92,9 @@ impl Selection {
     /// shift-drag selects the intervals dragged over. `index_at` maps a screen x to an interval.
     pub fn pointer(&mut self, ui: &Ui, response: &Response, n: usize, index_at: impl Fn(f32) -> usize) {
         // the release frame is skipped: shift is often let go just before the button, which would drop the range
-        let Some(pos) = response.interact_pointer_pos().filter(|_| n > 0 && response.is_pointer_button_down_on()) else { return };
+        // primary only: a right click opens the Save as PNG menu
+        let primary = ui.input(|i| i.pointer.primary_down());
+        let Some(pos) = response.interact_pointer_pos().filter(|_| n > 0 && primary && response.is_pointer_button_down_on()) else { return };
         // shift counts when the press starts, and holds for the whole drag
         let shift = if ui.input(|i| i.pointer.any_pressed()) {
             let shift = ui.input(|i| i.modifiers.shift);

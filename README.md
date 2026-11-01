@@ -15,7 +15,10 @@ Recordings can also be handled from the window:
 
 - **File ▸ Open recording…** (Ctrl/Cmd+O), or drop a `.arches` file on the window, loads a saved run. Turn on **File ▸ Animate replays** to play it back interval by interval instead.
 - **File ▸ Save run as…** (Ctrl/Cmd+S) saves the run on screen. Every live run is recorded to a temporary file as it arrives; saving moves it to the chosen file, and a run that is still going keeps recording there. An unsaved live run is discarded when the next run starts or the window closes.
+- **File ▸ Open recent** lists the last 10 recordings opened or saved, however they were opened (menu, drop or `--replay`).
 - The window keeps listening while a file is open; a new Arches run takes over the view when it connects.
+
+The window size and position, the tab, the Units metric, the Architecture overlay, **Highlight changes** and the File menu options are remembered between sessions. `--tab` overrides the remembered tab.
 
 ## Views
 
@@ -45,6 +48,18 @@ While a live run streams, the status bar shows an estimate of the time left. It 
 
 When a live run finishes, or its stream drops before DONE, the window flashes in the taskbar and shows a desktop notification if it is in the background. Turn this off with **File ▸ Notify when a live run ends**. Both events are also written to the Log.
 
+### Bookmarks
+
+**+ Bookmark** beside the playback controls, or B, pins a note to the end of the interval or range on view (the latest cycle when following a live run) and puts the cursor in its note. Bookmarks are flagged on the scrubber (hover a flag for its note) and drawn as amber lines in the charts. The **Bookmarks** section of the side panel lists them: click a cycle to view it, edit a note in place, or remove one.
+
+Bookmarks are saved with the recording: each change is appended to the `.arches` file as a BOOKMARKS message when you leave the note field (or close the window), and the last one in a file is the current list. A live run's bookmarks go into its recording, so they are kept when the run is saved. A recording on read-only media can't keep them; the Log says so.
+
+### Export
+
+- **File ▸ Export ▸ Time series…** writes every chart's series, one row per logging interval: CSV, or JSON (with the run's configuration and bookmarks) if the file name ends in `.json`. Series that are undefined in an interval, such as a hit rate with no accesses, are left empty.
+- **File ▸ Export ▸ Per-unit data on view…** writes every heatmap metric and the raw per-unit counters (cache hits, half-misses, misses, MSHR stalls and bytes read, DRAM bytes and requests, rays, instructions issued per TP) for the interval or range on view, or the whole run. CSV has one row per unit and value (`cycle_start, cycle_end, section, name, measure, unit_index, unit, value`); JSON nests them by metric and adds the chip-wide instruction mix.
+- **Save as PNG…** in the right-click menu of a chart, the Units heatmap or timeline, the Architecture diagram or the memory chart saves what is on screen of it, at screen resolution. Right-click the framebuffer for **Save frame as PNG…**, which saves the snapshot on view at full resolution.
+
 `--tab charts|units|architecture|summary` picks the tab to open at startup.
 
 Then run Arches from the `live-stream` branch. It connects automatically, and if the visualizer isn't running it continues without it.
@@ -66,6 +81,7 @@ Each message is `[u32 length][u8 type][payload]`, all little-endian, where `leng
 | 2    | STATS | JSON: raw counters for one logging interval (DRAM, L3/L2/L1d, texture, RT core, per-instruction-type issue and stall counts), plus per-unit counters under `units` and `tp.issued_per_tp` for the Units heatmaps |
 | 3    | FRAME | `u64 cycle, u32 width, u32 height`, then RGBA8 pixels, bottom row first |
 | 4    | DONE  | JSON: final cycles, frame time, power, energy, rays |
+| 5    | BOOKMARKS | JSON list of `{cycle, note}`. Written by RusticArches into recordings, never sent by Arches; the last one in a file wins |
 
 ## Verifying the stream
 

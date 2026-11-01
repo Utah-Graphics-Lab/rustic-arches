@@ -9,6 +9,8 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+use serde::{Deserialize, Serialize};
+
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 
 use crate::heatmap;
@@ -36,8 +38,8 @@ const ROW_H: f32 = 15.0;
 const SWATCH: f32 = 10.0;
 const MARGIN: f32 = 12.0;
 
-#[derive(Clone, Copy, PartialEq)]
-enum Overlay {
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Overlay {
     None,
     Activity,
     HitRate,
@@ -76,7 +78,7 @@ impl Overlay {
 }
 
 pub struct DiagramView {
-    overlay: Overlay,
+    pub overlay: Overlay,
 }
 
 impl Default for DiagramView {
@@ -502,6 +504,7 @@ impl DiagramView {
             // use the full width so the diagram can be centered on wide screens
             let width = (size.x + 2.0 * MARGIN).max(ui.available_width());
             let (rect, response) = ui.allocate_exact_size(vec2(width, size.y + 2.0 * MARGIN), Sense::hover());
+            crate::snapshot::menu(ui, &response, rect, "Architecture");
             let origin = rect.min.to_vec2() + vec2((width - size.x) / 2.0, MARGIN);
             let at = |r: Rect| r.translate(origin);
             let painter = ui.painter_at(rect);

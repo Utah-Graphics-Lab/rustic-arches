@@ -2,6 +2,8 @@
 
 use std::ops::RangeInclusive;
 
+use serde::{Deserialize, Serialize};
+
 use crate::protocol::{CacheConfig, Hello, UnitCacheLogs, UnitLogs};
 
 /// One logging interval of per-unit counters.
@@ -97,7 +99,7 @@ pub enum Tp<'a> {
 }
 
 impl Tp<'_> {
-    fn get(&self, i: usize) -> Option<f64> {
+    pub fn get(&self, i: usize) -> Option<f64> {
         match self {
             Tp::Narrow(v) => v.get(i).map(|&x| x as f64),
             Tp::Wide(v) => v.get(i).map(|&x| x as f64),
@@ -125,7 +127,7 @@ pub enum Kind {
     Partition,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 pub enum Metric {
     TpIpc,
     L1dHitRate,

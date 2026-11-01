@@ -6,12 +6,15 @@
 use std::io::{self, Read};
 
 use anyhow::{Context as _, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 pub const HELLO: u8 = 1;
 pub const STATS: u8 = 2;
 pub const FRAME: u8 = 3;
 pub const DONE: u8 = 4;
+/// Written by RusticArches, not Arches: the run's bookmarks, appended to its recording whenever they
+/// change. The last one in a file is the current list.
+pub const BOOKMARKS: u8 = 5;
 
 /// Guards against a corrupt length prefix allocating gigabytes.
 const MAX_MESSAGE_LEN: u32 = 512 << 20;
@@ -239,6 +242,14 @@ pub enum Message {
     Stats(Box<Stats>),
     Frame(Frame),
     Done(Done),
+    Bookmarks(Vec<Bookmark>),
+}
+
+/// A note pinned to a cycle of the run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Bookmark {
+    pub cycle: u64,
+    pub note: String,
 }
 
 /// Reads one raw `(type, payload)` pair. Returns `Ok(None)` on a clean end of stream.
@@ -276,6 +287,7 @@ pub fn decode(ty: u8, payload: &[u8]) -> anyhow::Result<Option<Message>> {
         HELLO => Message::Hello(Box::new(serde_json::from_slice(payload).context("HELLO")?)),
         STATS => Message::Stats(Box::new(serde_json::from_slice(payload).context("STATS")?)),
         DONE => Message::Done(serde_json::from_slice(payload).context("DONE")?),
+        BOOKMARKS => Message::Bookmarks(serde_json::from_slice(payload).context("BOOKMARKS")?),
         FRAME => {
             if payload.len() < 16 {
                 bail!("FRAME too short");
@@ -323,6 +335,15 @@ mod tests {
         assert_eq!(stats.l3.accesses(), 6);
         assert_eq!(stats.rtc.rays, 9);
         assert_eq!(stats.tp.issued, [1, 2]);
+    }
+
+    #[test]
+    fn round_trips_bookmarks() {
+        let bookmarks = vec![Bookmark { cycle: 1200, note: "L2 stalls start".into() }];
+        let wire = encode_raw(BOOKMARKS, &serde_json::to_vec(&bookmarks).unwrap());
+        let (ty, raw) = read_raw(&mut wire.as_slice()).unwrap().unwrap();
+        let Some(Message::Bookmarks(read)) = decode(ty, &raw).unwrap() else { panic!("not bookmarks") };
+        assert_eq!(read, bookmarks);
     }
 
     #[test]

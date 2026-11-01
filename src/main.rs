@@ -1,5 +1,6 @@
 mod app;
 mod diagram;
+mod export;
 mod frames;
 mod heatmap;
 mod memory_chart;
@@ -7,6 +8,7 @@ mod model;
 mod net;
 mod protocol;
 mod selection;
+mod snapshot;
 mod units;
 mod units_view;
 
@@ -28,7 +30,7 @@ OPTIONS:
     --record <FILE>          Save each incoming stream to FILE (FILE.2, FILE.3, ... for later runs)
     --replay <FILE>          Open a recorded stream at startup
     --replay-interval <MS>   Delay between replayed logging intervals [default: 20]
-    --tab <TAB>              Tab to open: charts, units, architecture or summary [default: charts]
+    --tab <TAB>              Tab to open: charts, units, architecture or summary [default: the last one used]
     -h, --help               Print this help
 
 Recordings can also be opened and saved from the File menu, or opened by dropping them on the window.
@@ -39,7 +41,8 @@ struct Args {
     record: Option<PathBuf>,
     replay: Option<PathBuf>,
     replay_interval: Duration,
-    tab: app::Tab,
+    /// Overrides the tab remembered from the last session.
+    tab: Option<app::Tab>,
 }
 
 fn parse_args() -> anyhow::Result<Args> {
@@ -48,7 +51,7 @@ fn parse_args() -> anyhow::Result<Args> {
         record: None,
         replay: None,
         replay_interval: Duration::from_millis(20),
-        tab: app::Tab::Charts,
+        tab: None,
     };
 
     let mut iter = std::env::args().skip(1);
@@ -60,13 +63,13 @@ fn parse_args() -> anyhow::Result<Args> {
             "--replay" => args.replay = Some(value()?.into()),
             "--replay-interval" => args.replay_interval = Duration::from_millis(value()?.parse()?),
             "--tab" => {
-                args.tab = match value()?.as_str() {
+                args.tab = Some(match value()?.as_str() {
                     "charts" => app::Tab::Charts,
                     "units" => app::Tab::Units,
                     "architecture" => app::Tab::Architecture,
                     "summary" => app::Tab::Summary,
                     other => bail!("unknown tab {other}; expected charts, units, architecture or summary"),
-                }
+                })
             }
             "-h" | "--help" => {
                 print!("{USAGE}");
@@ -97,7 +100,7 @@ fn main() -> anyhow::Result<()> {
             if let Some(path) = args.replay {
                 net::spawn_replay(feed.clone(), path, Some(args.replay_interval));
             }
-            Ok(Box::new(app::ArchesApp::new(rx, feed, args.tab)))
+            Ok(Box::new(app::ArchesApp::new(rx, feed, args.tab, cc.storage)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))

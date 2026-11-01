@@ -206,6 +206,8 @@ pub struct FrameResponse {
     pub clicked: Option<(u64, u64)>,
     /// First write window of the hovered pixel, marked on the scrubber.
     pub hovered: Option<(u64, u64)>,
+    /// "Save frame as PNG…" was picked from the right-click menu.
+    pub save: bool,
 }
 
 /// The snapshot history and what the panel is showing of it.
@@ -268,6 +270,11 @@ impl Frames {
         }
     }
 
+    /// The snapshot on view, at full resolution.
+    pub fn shown_image(&self) -> Option<&ColorImage> {
+        self.shown.as_ref().map(|(_, image)| &**image)
+    }
+
     pub fn ui(&mut self, ui: &mut Ui) -> FrameResponse {
         let mut out = FrameResponse::default();
         let h = &self.history;
@@ -278,6 +285,12 @@ impl Frames {
         let k = *k;
 
         let response = ui.add(egui::Image::new(texture).shrink_to_fit().sense(Sense::click()));
+        response.context_menu(|ui| {
+            if ui.button("Save frame as PNG…").on_hover_text("The snapshot on view at full resolution").clicked() {
+                out.save = true;
+                ui.close();
+            }
+        });
         let rect = response.rect;
         if self.show_changes
             && let Some(overlay) = &self.overlay

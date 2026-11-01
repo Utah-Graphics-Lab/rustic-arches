@@ -4,20 +4,55 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, ColorImage, Key, KeyboardShortcut, Modifiers, RichText, Ui};
 use egui_plot::{Legend, Line, Plot, PlotPoints, VLine};
+use serde::{Deserialize, Serialize};
 
 use crate::model::{CACHE_LEVELS, Run, Series};
 use crate::net::{self, Event, Feed, Tagged};
-use crate::protocol::{Frame, Message};
-use crate::diagram::DiagramView;
+use crate::protocol::{self, Bookmark, Frame, Message};
+use crate::diagram::{DiagramView, Overlay};
+use crate::export;
 use crate::frames::Frames;
 use crate::memory_chart;
 use crate::selection::Selection;
+use crate::snapshot;
+use crate::units::Metric;
 use crate::units_view::UnitsView;
 
 const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
 const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
 /// Delay per logging interval when "Animate replays" is on.
 const REPLAY_PACE: Duration = Duration::from_millis(20);
+/// Recordings listed under File ▸ Open recent.
+const RECENT: usize = 10;
+/// Bookmark flags and lines.
+const BOOKMARK: Color32 = Color32::from_rgb(255, 185, 40);
+
+/// What is remembered between sessions. eframe keeps the window size and position itself.
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct Settings {
+    recent: Vec<PathBuf>,
+    tab: Tab,
+    notify: bool,
+    animate_replays: bool,
+    units_metric: Metric,
+    diagram_overlay: Overlay,
+    show_changes: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            recent: Vec::new(),
+            tab: Tab::Charts,
+            notify: true,
+            animate_replays: false,
+            units_metric: UnitsView::default().metric,
+            diagram_overlay: DiagramView::default().overlay,
+            show_changes: false,
+        }
+    }
+}
 
 /// A live run finished or its stream dropped, to tell the user about when they are not looking.
 struct Alert {
@@ -62,6 +97,8 @@ pub struct ArchesApp {
     /// Result of the last save, shown in the status bar.
     save_note: Option<(bool, String)>,
     animate_replays: bool,
+    /// Recently opened or saved recordings, newest first.
+    recent: Vec<PathBuf>,
     /// Desktop notification and taskbar flash when a live run ends while the window is in the background.
     notify: bool,
     alerts: Vec<Alert>,
@@ -72,9 +109,17 @@ pub struct ArchesApp {
     diagram_view: DiagramView,
     /// Interval shown by the Units and Architecture tabs.
     selection: Selection,
+    /// The bookmarks changed since they were last appended to the recording.
+    bookmarks_dirty: bool,
+    /// The user changed this run's bookmarks, so lists read back from its recording are stale.
+    bookmarks_edited: bool,
+    /// Index of a bookmark whose note gets keyboard focus next frame.
+    focus_bookmark: Option<usize>,
+    /// "Save frame as PNG…" was picked; the dialog runs at the end of the frame.
+    save_frame: bool,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum Tab {
     Charts,
     Units,
@@ -83,7 +128,11 @@ pub enum Tab {
 }
 
 impl ArchesApp {
-    pub fn new(rx: Receiver<Tagged>, feed: Feed, tab: Tab) -> Self {
+    /// `tab` overrides the one remembered from the last session.
+    pub fn new(rx: Receiver<Tagged>, feed: Feed, tab: Option<Tab>, storage: Option<&dyn eframe::Storage>) -> Self {
+        let settings: Settings = storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
+        let mut frames = Frames::default();
+        frames.show_changes = settings.show_changes;
         Self {
             rx,
             feed,
@@ -91,18 +140,116 @@ impl ArchesApp {
             listen_addr: None,
             source: None,
             run: None,
-            frames: Frames::default(),
+            frames,
             pixel_span: None,
             messages: Vec::new(),
             save_note: None,
-            animate_replays: false,
-            notify: true,
+            animate_replays: settings.animate_replays,
+            recent: settings.recent,
+            notify: settings.notify,
             alerts: Vec::new(),
             stats_at: None,
-            tab,
-            units_view: UnitsView::default(),
-            diagram_view: DiagramView::default(),
+            tab: tab.unwrap_or(settings.tab),
+            units_view: {
+                let mut view = UnitsView::default();
+                view.metric = settings.units_metric;
+                view
+            },
+            diagram_view: DiagramView { overlay: settings.diagram_overlay },
             selection: Selection::default(),
+            bookmarks_dirty: false,
+            bookmarks_edited: false,
+            focus_bookmark: None,
+            save_frame: false,
+        }
+    }
+
+    /// Shows the outcome of a save or export in the status bar and the log.
+    fn report(&mut self, result: Result<String, String>) {
+        let note = match result {
+            Ok(text) => (true, text),
+            Err(text) => (false, text),
+        };
+        self.note(note.1.clone());
+        self.save_note = Some(note);
+    }
+
+    /// File name stem for saves and exports of the run on screen.
+    fn stem(&self) -> String {
+        self.run.as_ref().map_or_else(|| "rustic-arches".to_owned(), file_stem)
+    }
+
+    fn export_dialog(&mut self, frame: &eframe::Frame, per_unit: bool) {
+        let Some(run) = &self.run else { return };
+        let suffix = match (per_unit, self.selection.cycles(&run.units)) {
+            (false, _) => "series".to_owned(),
+            (true, Some((start, end))) => format!("units-{start}-{end}"),
+            (true, None) => "units-whole-run".to_owned(),
+        };
+        let picked = file_dialog(frame)
+            .set_title(if per_unit { "Export per-unit data on view" } else { "Export time series" })
+            .set_file_name(format!("{}-{suffix}.csv", file_stem(run)))
+            .add_filter("CSV", &["csv"])
+            .add_filter("JSON", &["json"])
+            .save_file();
+        let Some(mut path) = picked else { return };
+        if path.extension().is_none() {
+            path.set_extension("csv");
+        }
+        let json = export::is_json(&path);
+        let text = if per_unit { export::units(run, &mut self.selection, json) } else { Some(export::time_series(run, json)) };
+        let name = path.display().to_string();
+        let result = match text {
+            None => Err("nothing to export yet".to_owned()),
+            Some(text) => std::fs::write(&path, text).map(|()| format!("exported to {name}")).map_err(|e| format!("could not export to {name}: {e}")),
+        };
+        self.report(result);
+    }
+
+    fn png_dialog(&mut self, frame: &eframe::Frame, ctx: &egui::Context, request: snapshot::Request) {
+        if let Some(path) = png_dialog(frame, &snapshot::file_name(&self.stem(), &request.name)) {
+            snapshot::capture(ctx, path, request.rect);
+        }
+    }
+
+    fn frame_dialog(&mut self, frame: &eframe::Frame) {
+        let Some(path) = png_dialog(frame, &snapshot::file_name(&self.stem(), "frame")) else { return };
+        let Some(image) = self.frames.shown_image() else { return };
+        let result = snapshot::save_png(&path, image).map(|()| format!("saved {}", path.display()));
+        self.report(result);
+    }
+
+    /// Pins a bookmark to the end of the interval or range on view (the latest cycle when following),
+    /// and focuses its note.
+    fn add_bookmark(&mut self) {
+        let selected = self.selected_cycle();
+        let Some(run) = &mut self.run else { return };
+        let cycle = selected.unwrap_or(run.cycle());
+        let index = match run.bookmarks.binary_search_by_key(&cycle, |b| b.cycle) {
+            Ok(existing) => existing,
+            Err(at) => {
+                run.bookmarks.insert(at, Bookmark { cycle, note: String::new() });
+                self.bookmarks_dirty = true;
+                self.bookmarks_edited = true;
+                at
+            }
+        };
+        self.focus_bookmark = Some(index);
+    }
+
+    /// Appends the bookmarks to the run's recording if they changed. The last list in a file wins.
+    fn save_bookmarks(&mut self) {
+        if !std::mem::take(&mut self.bookmarks_dirty) {
+            return;
+        }
+        let (Some(source), Some(run)) = (&self.source, &self.run) else { return };
+        let payload = serde_json::to_vec(&run.bookmarks).expect("bookmarks serialize");
+        let result = match source {
+            Source::Live { id } => self.feed.append_live(*id, protocol::BOOKMARKS, &payload),
+            Source::File { path, .. } => net::append_file(path, protocol::BOOKMARKS, &payload),
+        };
+        if let Err(e) = result {
+            self.note(format!("could not save the bookmarks to the recording: {e}"));
         }
     }
 
@@ -111,8 +258,27 @@ impl ArchesApp {
         net::spawn_replay(self.feed.clone(), path, self.animate_replays.then_some(REPLAY_PACE));
     }
 
-    fn open_dialog(&mut self) {
-        let picked = rfd::FileDialog::new()
+    /// Puts `path` at the top of File ▸ Open recent.
+    fn remember(&mut self, path: &Path) {
+        self.recent.retain(|p| !same_file(p, path));
+        self.recent.insert(0, path.to_path_buf());
+        self.recent.truncate(RECENT);
+    }
+
+    fn settings(&self) -> Settings {
+        Settings {
+            recent: self.recent.clone(),
+            tab: self.tab,
+            notify: self.notify,
+            animate_replays: self.animate_replays,
+            units_metric: self.units_view.metric,
+            diagram_overlay: self.diagram_view.overlay,
+            show_changes: self.frames.show_changes,
+        }
+    }
+
+    fn open_dialog(&mut self, frame: &eframe::Frame) {
+        let picked = file_dialog(frame)
             .set_title("Open Arches recording")
             .add_filter("Arches recording", &["arches"])
             .add_filter("All files", &["*"])
@@ -122,9 +288,9 @@ impl ArchesApp {
         }
     }
 
-    fn save_dialog(&mut self) {
+    fn save_dialog(&mut self, frame: &eframe::Frame) {
         let (Some(source), Some(run)) = (&self.source, &self.run) else { return };
-        let picked = rfd::FileDialog::new()
+        let picked = file_dialog(frame)
             .set_title("Save run")
             .set_file_name(default_file_name(run))
             .add_filter("Arches recording", &["arches"])
@@ -140,6 +306,9 @@ impl ArchesApp {
             Source::File { path, .. } => std::fs::copy(path, &dest).map(|_| ()),
         };
         let name = dest.display().to_string();
+        if result.is_ok() {
+            self.remember(&dest);
+        }
         let note = match result {
             Ok(()) => (true, format!("saved to {name}")),
             Err(e) => (false, format!("could not save to {name}: {e}")),
@@ -195,7 +364,8 @@ impl ArchesApp {
                     self.listen_addr = Some(addr);
                 }
                 Event::Connected { peer, file } => {
-                    // the newest source takes over the view
+                    // the newest source takes over the view; the old run's bookmarks go to its recording first
+                    self.save_bookmarks();
                     let text = match &file {
                         Some(_) => format!("file: {peer}"),
                         None => format!("live: {peer}"),
@@ -203,6 +373,10 @@ impl ArchesApp {
                     self.note(format!("opened {text}"));
                     self.status = Status::Connected(text);
                     self.save_note = None;
+                    if let Some(path) = &file {
+                        // however it was opened: menu, drop, Open recent or --replay
+                        self.remember(path);
+                    }
                     self.source = Some(match file {
                         Some(path) => Source::File { id: source, path },
                         None => Source::Live { id: source },
@@ -248,6 +422,17 @@ impl ArchesApp {
                 self.units_view = UnitsView::default();
                 self.selection = Selection::default();
                 self.frames = Frames::default();
+                self.bookmarks_dirty = false;
+                self.bookmarks_edited = false;
+                self.focus_bookmark = None;
+            }
+            Message::Bookmarks(mut list) => {
+                if let Some(run) = &mut self.run
+                    && !self.bookmarks_edited
+                {
+                    list.sort_by_key(|b| b.cycle);
+                    run.bookmarks = list;
+                }
             }
             Message::Stats(stats) => match &mut self.run {
                 Some(run) => {
@@ -351,10 +536,60 @@ impl ArchesApp {
 
         if let Some(run) = &self.run {
             let selection = &mut self.selection;
+            let mut add = false;
             ui.horizontal(|ui| {
                 selection.playback_controls(ui, run.units.intervals.len());
+                add = ui.button("+ Bookmark").on_hover_text("Pin a note to the cycle on view (B). Saved with the recording.").clicked();
                 progress_scrubber(ui, run, selection, self.pixel_span);
             });
+            if add {
+                self.add_bookmark();
+            }
+        }
+    }
+
+    fn bookmarks_ui(&mut self, ui: &mut Ui) {
+        let Some(run) = &mut self.run else { return };
+        let focus = self.focus_bookmark.take();
+        let mut header = egui::CollapsingHeader::new(format!("Bookmarks ({})", run.bookmarks.len())).id_salt("bookmarks");
+        if focus.is_some() {
+            header = header.open(Some(true));
+        }
+        let (mut jump, mut remove, mut changed) = (None, None, false);
+        header.show(ui, |ui| {
+            if run.bookmarks.is_empty() {
+                ui.weak("Press B or + Bookmark to pin a note to the cycle on view. Bookmarks are saved with the recording.");
+                return;
+            }
+            for (i, bookmark) in run.bookmarks.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(si(bookmark.cycle as f64)).min_size(egui::vec2(56.0, 0.0))).on_hover_text(format!("View cycle {}", bookmark.cycle)).clicked() {
+                        jump = Some(bookmark.cycle);
+                    }
+                    let remove_width = 64.0;
+                    let note = ui.add(egui::TextEdit::singleline(&mut bookmark.note).hint_text("note").desired_width(ui.available_width() - remove_width));
+                    if focus == Some(i) {
+                        note.request_focus();
+                        note.scroll_to_me(None);
+                    }
+                    changed |= note.changed();
+                    if ui.small_button("Remove").clicked() {
+                        remove = Some(i);
+                    }
+                });
+            }
+        });
+        if let Some(i) = remove {
+            run.bookmarks.remove(i);
+            changed = true;
+        }
+        if changed {
+            self.bookmarks_dirty = true;
+            self.bookmarks_edited = true;
+        }
+        if let Some(cycle) = jump {
+            let history = &run.units;
+            self.selection.pick(history.index_at(cycle as f64), history.intervals.len(), false);
         }
     }
 
@@ -362,6 +597,7 @@ impl ArchesApp {
         ui.heading("Framebuffer");
         let pixel = self.frames.ui(ui);
         self.pixel_span = pixel.hovered;
+        self.save_frame |= pixel.save;
         if let (Some((_, end)), Some(run)) = (pixel.clicked, &self.run) {
             let history = &run.units;
             let extend = ui.input(|i| i.modifiers.shift);
@@ -420,6 +656,9 @@ impl ArchesApp {
                 }
             });
         });
+
+        self.bookmarks_ui(ui);
+        let Some(run) = &self.run else { return };
 
         egui::CollapsingHeader::new("Configuration").show(ui, |ui| {
             let h = &run.hello;
@@ -502,6 +741,8 @@ impl ArchesApp {
     /// `markers`: cycles marking the selection, drawn as vertical lines. Returns the cycle clicked in a chart.
     fn charts(ui: &mut Ui, run: &Run, markers: &[f64]) -> Option<f64> {
         let mut clicked = None;
+        let bookmarks: Vec<f64> = run.bookmarks.iter().map(|b| b.cycle as f64).collect();
+        let markers = &Marks { selection: markers, bookmarks: &bookmarks };
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.columns(2, |cols| {
                 clicked = chart(
@@ -533,7 +774,7 @@ impl ArchesApp {
 }
 
 impl eframe::App for ArchesApp {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_events();
         self.send_alerts(&ctx);
@@ -542,13 +783,23 @@ impl eframe::App for ArchesApp {
         if let Some(run) = &self.run {
             let n = run.units.intervals.len();
             self.selection.keys(&ctx, n);
+            let typing = ctx.memory(|m| m.focused().is_some());
+            if !typing && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::B)) {
+                self.add_bookmark();
+            }
             if self.selection.advance(ctx.input(|i| i.stable_dt).min(0.1), n) {
                 ctx.request_repaint();
             }
         }
 
         let can_save = self.source.is_some() && self.run.is_some();
+        for result in snapshot::receive(&ctx) {
+            self.report(result.map(|path| format!("saved {}", path.display())));
+        }
+
         let mut open = ctx.input_mut(|i| i.consume_shortcut(&OPEN));
+        let (mut export_series, mut export_units) = (false, false);
+        let mut reopen = None;
         let mut save = ctx.input_mut(|i| i.consume_shortcut(&SAVE)) && can_save;
         let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
         let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
@@ -557,7 +808,41 @@ impl eframe::App for ArchesApp {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
                     open |= ui.add(egui::Button::new("Open recording…").shortcut_text(ui.ctx().format_shortcut(&OPEN))).clicked();
+                    ui.menu_button("Open recent", |ui| {
+                        if self.recent.is_empty() {
+                            ui.weak("No recordings yet");
+                        }
+                        for path in &self.recent {
+                            let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+                            let button = ui
+                                .add_enabled(path.exists(), egui::Button::new(name))
+                                .on_hover_text(path.display().to_string())
+                                .on_disabled_hover_text(format!("{} (not found)", path.display()));
+                            if button.clicked() {
+                                reopen = Some(path.clone());
+                            }
+                        }
+                        if !self.recent.is_empty() {
+                            ui.separator();
+                            if ui.button("Clear list").clicked() {
+                                self.recent.clear();
+                            }
+                        }
+                    });
                     save |= ui.add_enabled(can_save, egui::Button::new("Save run as…").shortcut_text(ui.ctx().format_shortcut(&SAVE))).clicked();
+                    ui.menu_button("Export", |ui| {
+                        let has_run = self.run.is_some();
+                        export_series |= ui
+                            .add_enabled(has_run, egui::Button::new("Time series…"))
+                            .on_hover_text("Every chart's series, one row per logging interval, as CSV or JSON (by file extension)")
+                            .clicked();
+                        export_units |= ui
+                            .add_enabled(has_run, egui::Button::new("Per-unit data on view…"))
+                            .on_hover_text("Every heatmap metric and raw counter of every unit, over the interval or range on view, as CSV or JSON")
+                            .clicked();
+                        ui.separator();
+                        ui.weak("Right-click a chart, heatmap or the framebuffer to save it as PNG");
+                    });
                     ui.separator();
                     ui.checkbox(&mut self.notify, "Notify when a live run ends")
                         .on_hover_text("When the window is in the background: a desktop notification and a taskbar flash when a run finishes or its stream drops");
@@ -579,10 +864,12 @@ impl eframe::App for ArchesApp {
 
         // native dialogs block, so run them after the menu has closed
         if open {
-            self.open_dialog();
+            self.open_dialog(frame);
         } else if save {
-            self.save_dialog();
-        } else if let Some(path) = dropped {
+            self.save_dialog(frame);
+        } else if export_series || export_units {
+            self.export_dialog(frame, export_units);
+        } else if let Some(path) = reopen.or(dropped) {
             self.open_file(path);
         }
 
@@ -596,9 +883,27 @@ impl eframe::App for ArchesApp {
             egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui));
         });
         egui::CentralPanel::default().show(ui, |ui| self.central(ui));
+
+        // asked for from right-click menus while drawing
+        if let Some(request) = snapshot::take_request(&ctx) {
+            self.png_dialog(frame, &ctx, request);
+        }
+        if std::mem::take(&mut self.save_frame) {
+            self.frame_dialog(frame);
+        }
+
+        // not while a note is being typed, which would append a list per keystroke
+        if self.bookmarks_dirty && ctx.memory(|m| m.focused().is_none()) {
+            self.save_bookmarks();
+        }
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, eframe::APP_KEY, &self.settings());
     }
 
     fn on_exit(&mut self) {
+        self.save_bookmarks();
         // an unsaved live run only exists in a temporary file
         self.feed.discard_recording();
     }
@@ -621,10 +926,27 @@ fn duration(seconds: f64) -> String {
 
 /// e.g. "trax-sponza-256x256.arches"
 fn default_file_name(run: &Run) -> String {
+    format!("{}.arches", file_stem(run))
+}
+
+/// e.g. "trax-sponza-256x256"
+fn file_stem(run: &Run) -> String {
     let h = &run.hello;
     let name = format!("{}-{}-{}x{}", h.arch, h.scene, h.framebuffer_width, h.framebuffer_height);
-    let clean: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c.to_ascii_lowercase() } else { '_' }).collect();
-    format!("{clean}.arches")
+    name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c.to_ascii_lowercase() } else { '_' }).collect()
+}
+
+/// A file dialog owned by the app window, so it stays in front of it and blocks it like any modal dialog.
+fn file_dialog(frame: &eframe::Frame) -> rfd::FileDialog {
+    rfd::FileDialog::new().set_parent(frame)
+}
+
+fn png_dialog(frame: &eframe::Frame, name: &str) -> Option<PathBuf> {
+    let mut path = file_dialog(frame).set_title("Save as PNG").set_file_name(name).add_filter("PNG image", &["png"]).save_file()?;
+    if path.extension().is_none() {
+        path.set_extension("png");
+    }
+    Some(path)
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -683,6 +1005,14 @@ fn progress_scrubber(ui: &mut Ui, run: &Run, selection: &mut Selection, pixel_sp
         painter.rect_filled(band, 0.0, Color32::from_rgb(230, 40, 200));
     }
 
+    // flags on the top edge
+    for bookmark in &run.bookmarks {
+        let x = to_x(bookmark.cycle as f64);
+        let top = rect.top();
+        painter.vline(x, rect.y_range(), egui::Stroke::new(1.5, BOOKMARK));
+        painter.add(egui::Shape::convex_polygon(vec![egui::pos2(x, top), egui::pos2(x + 7.0, top + 3.5), egui::pos2(x, top + 7.0)], BOOKMARK, egui::Stroke::NONE));
+    }
+
     let mut text = match run.done {
         Some(_) => "done".to_owned(),
         None => format!("{:.0}% threads launched", run.launch_progress() * 100.0),
@@ -696,36 +1026,55 @@ fn progress_scrubber(ui: &mut Ui, run: &Run, selection: &mut Selection, pixel_sp
 
     if let Some(pos) = response.hover_pos() {
         let hint = if n > 0 { " · click or drag to view this interval, shift-drag for a range · arrow keys step, Space plays" } else { "" };
-        response.on_hover_text_at_pointer(format!("cycle {}{hint}", si(to_cycle(pos.x))));
+        let near = run.bookmarks.iter().filter(|b| (to_x(b.cycle as f64) - pos.x).abs() <= 4.0).min_by_key(|b| (to_x(b.cycle as f64) - pos.x).abs() as u32);
+        let text = match near {
+            Some(b) if b.note.is_empty() => format!("Bookmark at cycle {}", si(b.cycle as f64)),
+            Some(b) => format!("Bookmark at cycle {}: {}", si(b.cycle as f64), b.note),
+            None => format!("cycle {}{hint}", si(to_cycle(pos.x))),
+        };
+        response.on_hover_text_at_pointer(text);
     }
 }
 
+/// Cycles marked with vertical lines in every chart.
+struct Marks<'a> {
+    selection: &'a [f64],
+    bookmarks: &'a [f64],
+}
+
 /// Returns the cycle clicked, if the chart was clicked.
-fn chart(ui: &mut Ui, markers: &[f64], title: &str, unit: &str, lines: &[(&str, &Series)]) -> Option<f64> {
-    ui.label(RichText::new(title).strong());
-    let clicked = Plot::new(title)
-        .height(200.0)
-        .legend(Legend::default())
-        .link_axis("cycles", [true, false])
-        .link_cursor("cycles", [true, false])
-        .include_y(0.0)
-        .allow_scroll(false)
-        .y_axis_label(unit)
-        // cycle labels like "80k" are short; egui_plot's default 60 px minimum spacing
-        // hid them whenever the 10k ticks landed just under it
-        .custom_x_axes(vec![egui_plot::AxisHints::new_x().formatter(|mark, _| si(mark.value)).label_spacing(32.0..=48.0)])
-        .show(ui, |plot| {
-            for &(name, series) in lines {
-                plot.line(Line::new(name, PlotPoints::Borrowed(&series.0)).color(series_color(name)));
-            }
-            for &cycle in markers {
-                plot.vline(VLine::new("selection", cycle).color(Color32::GRAY));
-            }
-            plot.response().clicked().then(|| plot.pointer_coordinate().map(|p| p.x)).flatten()
-        })
-        .inner;
+fn chart(ui: &mut Ui, markers: &Marks, title: &str, unit: &str, lines: &[(&str, &Series)]) -> Option<f64> {
+    let chart = ui.vertical(|ui| {
+        ui.label(RichText::new(title).strong());
+        Plot::new(title)
+            .height(200.0)
+            .legend(Legend::default())
+            .link_axis("cycles", [true, false])
+            .link_cursor("cycles", [true, false])
+            .include_y(0.0)
+            .allow_scroll(false)
+            .y_axis_label(unit)
+            // cycle labels like "80k" are short; egui_plot's default 60 px minimum spacing
+            // hid them whenever the 10k ticks landed just under it
+            .custom_x_axes(vec![egui_plot::AxisHints::new_x().formatter(|mark, _| si(mark.value)).label_spacing(32.0..=48.0)])
+            .show(ui, |plot| {
+                for &(name, series) in lines {
+                    plot.line(Line::new(name, PlotPoints::Borrowed(&series.0)).color(series_color(name)));
+                }
+                // unnamed, so they stay out of the legend
+                for &cycle in markers.selection {
+                    plot.vline(VLine::new("", cycle).color(Color32::GRAY));
+                }
+                for &cycle in markers.bookmarks {
+                    plot.vline(VLine::new("", cycle).color(BOOKMARK));
+                }
+                plot.response().clicked().then(|| plot.pointer_coordinate().map(|p| p.x)).flatten()
+            })
+    });
+    // the PNG takes in the title and axes too
+    snapshot::menu(ui, &chart.inner.response, chart.response.rect, title);
     ui.add_space(8.0);
-    clicked
+    chart.inner.inner
 }
 
 /// Fixed color per unit so the same unit reads the same in every chart.

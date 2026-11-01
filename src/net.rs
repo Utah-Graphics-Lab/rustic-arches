@@ -130,10 +130,24 @@ impl Feed {
         }
     }
 
+    /// Appends a message to the recording of live run `source`, between the messages it streams.
+    pub fn append_live(&self, source: u64, ty: u8, payload: &[u8]) -> io::Result<()> {
+        let mut guard = self.recording.lock().unwrap();
+        match guard.as_mut().filter(|r| r.source == source) {
+            Some(recording) => recording.write(ty, payload).and_then(|()| recording.flush()),
+            None => Err(io::Error::new(io::ErrorKind::NotFound, "this run is no longer recorded (a newer run replaced it)")),
+        }
+    }
+
     /// Deletes an unsaved temporary recording. Call on exit.
     pub fn discard_recording(&self) {
         self.recording.lock().unwrap().take();
     }
+}
+
+/// Appends a message to a recording on disk.
+pub fn append_file(path: &Path, ty: u8, payload: &[u8]) -> io::Result<()> {
+    OpenOptions::new().append(true).open(path)?.write_all(&protocol::encode_raw(ty, payload))
 }
 
 /// Accepts Arches connections one at a time, forever. Each connection is recorded, to `record`

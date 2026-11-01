@@ -276,6 +276,7 @@ pub fn show(ui: &mut Ui, run: &Run, selection: &mut Selection) {
 
     egui::ScrollArea::both().show(ui, |ui| {
         let (rect, response) = ui.allocate_exact_size(vec2(WIDTH, height) * scale, Sense::hover());
+        crate::snapshot::menu(ui, &response, rect, "Memory chart");
         let canvas = Canvas { painter: ui.painter_at(rect), origin: rect.min, scale };
         canvas.painter.rect_filled(rect, 4.0, BACKGROUND);
         canvas.painter.rect_filled(canvas.rect(6.0, 6.0, LEGEND_X - 22.0, height - 12.0), 2.0, PANEL);

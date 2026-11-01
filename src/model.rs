@@ -2,7 +2,7 @@
 
 use egui_plot::PlotPoint;
 
-use crate::protocol::{CacheConfig, CacheLog, Done, Hello, Stats};
+use crate::protocol::{Bookmark, CacheConfig, CacheLog, Done, Hello, Stats};
 use crate::units::{ChipLog, UnitHistory};
 
 pub const CACHE_LEVELS: [&str; 3] = ["L1d$", "L2$", "L3$"];
@@ -53,6 +53,8 @@ pub struct Run {
     pub data_stalls: Vec<u64>,
     pub totals: Totals,
     pub units: UnitHistory,
+    /// Sorted by cycle.
+    pub bookmarks: Vec<Bookmark>,
 }
 
 /// How much of a run is left, extrapolated from its recent intervals.

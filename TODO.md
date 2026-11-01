@@ -19,10 +19,10 @@
 - [x] Bounded memory: cap the snapshot history, keep only every Nth old snapshot, or compress stored images
 
 ## Export and workflow
-- [ ] CSV/JSON export of the time series or of one interval's per-unit data
-- [ ] Save charts and heatmaps as PNG
-- [ ] Bookmarks/annotations on the timeline, saved with the recording
-- [ ] Recent files menu; remember window and tab state between sessions
+- [x] CSV/JSON export of the time series or of one interval's per-unit data
+- [x] Save charts and heatmaps as PNG
+- [x] Bookmarks/annotations on the timeline, saved with the recording
+- [x] Recent files menu; remember window and tab state between sessions
 
 ## Live session
 - [x] Alerts when a run finishes or the stream drops
