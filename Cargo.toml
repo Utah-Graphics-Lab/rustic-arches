@@ -6,7 +6,7 @@ edition = "2024"
 # macOS app bundle, built on a Mac with `cargo bundle --release` (cargo install cargo-bundle).
 [package.metadata.bundle]
 name = "Rustic Arches"
-identifier = "com.rusticarches.RusticArches"
+identifier = "cv.montalvo.eisen.rustic-arches"
 icon = ["assets/icon.icns"]
 category = "public.app-category.developer-tools"
 short_description = "Live visualizer for Arches simulator runs"
