@@ -136,6 +136,11 @@ impl Run {
 
         let caches = [(&stats.l1d, &hello.l1d), (&stats.l2, &hello.l2), (&stats.l3, &hello.l3)];
         for (level, (log, config)) in caches.into_iter().enumerate() {
+            // a level Arches doesn't describe (no L3 in most configs) stays empty: banks() would
+            // otherwise count it as one bank and chart its zero stalls as 0%
+            if config.units == 0 {
+                continue;
+            }
             let accesses = log.accesses() as f64;
             self.hit_rate[level].push(x, percent(log.hits as f64, accesses));
             self.half_miss_rate[level].push(x, percent(log.half_misses as f64, accesses));
@@ -292,6 +297,8 @@ mod tests {
         assert_eq!(run.launch_progress(), 0.25);
         // L2 had no accesses, so no hit rate point is recorded rather than NaN
         assert!(run.hit_rate[1].0.is_empty());
+        // L3 isn't described by the HELLO, so it gets no MSHR stall line either
+        assert!(run.mshr_stall_rate[2].0.is_empty());
     }
 
     #[test]
