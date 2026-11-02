@@ -244,7 +244,7 @@ pub fn hints(f: &Figures, hello: &Hello) -> Vec<Hint> {
     if let Some(spread) = f.tp_spread.filter(|&s| s >= UNEVEN) {
         hints.push(Hint::note(
             "Uneven load across TPs".into(),
-            format!("Instructions issued per TP vary by {:.0}% of the mean. The Units tab marks the TPs that stand out.", spread * 100.0),
+            format!("Instructions issued per TP vary by {:.0}% of the mean: some TPs do much more work than others.",spread * 100.0),
         ));
     }
 

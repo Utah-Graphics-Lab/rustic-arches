@@ -156,7 +156,11 @@ impl ArchesApp {
             notify: settings.notify,
             alerts: Vec::new(),
             stats_at: None,
-            tab: tab.unwrap_or(settings.tab),
+            // a remembered hidden tab would leave no way back to it, so fall back to Charts
+            tab: tab.unwrap_or(match settings.tab {
+                Tab::Units | Tab::Architecture => Tab::Charts,
+                t => t,
+            }),
             units_view: {
                 let mut view = UnitsView::default();
                 view.metric = settings.units_metric;
@@ -714,8 +718,7 @@ impl ArchesApp {
 
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tab, Tab::Charts, "Charts");
-            ui.selectable_value(&mut self.tab, Tab::Units, "Units");
-            ui.selectable_value(&mut self.tab, Tab::Architecture, "Architecture");
+            // Units and Architecture are hidden for now; still reachable with --tab
             ui.selectable_value(&mut self.tab, Tab::Summary, "Summary");
         });
         ui.separator();
@@ -763,9 +766,6 @@ impl ArchesApp {
                     clicked = clicked.or(chart(&mut cols[spec.column], markers, spec.title, spec.unit, &spec.lines, base));
                 }
             });
-
-            ui.add_space(8.0);
-            instruction_table(ui, run);
         });
         clicked
     }
@@ -1132,7 +1132,8 @@ fn levels(series: &[Series; 3]) -> [(&'static str, &Series); 3] {
     [(CACHE_LEVELS[0], &series[0]), (CACHE_LEVELS[1], &series[1]), (CACHE_LEVELS[2], &series[2])]
 }
 
-fn instruction_table(ui: &mut Ui, run: &Run) {
+/// The cumulative instruction mix, its rows split across two side-by-side tables.
+pub fn instruction_table(ui: &mut Ui, run: &Run) {
     let mix = run.instruction_mix();
     if mix.is_empty() {
         return;
@@ -1140,19 +1141,24 @@ fn instruction_table(ui: &mut Ui, run: &Run) {
     let total_issued: u64 = mix.iter().map(|m| m.1).sum();
 
     ui.label(RichText::new("Instruction mix (cumulative)").strong());
-    egui::Grid::new("instr_mix").num_columns(5).striped(true).min_col_width(80.0).show(ui, |ui| {
-        for header in ["Type", "Issued", "Share", "Resource stalls", "Data stalls"] {
-            ui.strong(header);
-        }
-        ui.end_row();
-        for (name, issued, resource, data) in mix {
-            ui.label(name);
-            ui.label(si(issued as f64));
-            let share = issued as f32 / total_issued.max(1) as f32;
-            ui.add(egui::ProgressBar::new(share).desired_width(120.0).text(format!("{:.1}%", share * 100.0)));
-            ui.label(si(resource as f64));
-            ui.label(si(data as f64));
-            ui.end_row();
+    let half = mix.len().div_ceil(2);
+    ui.columns(2, |cols| {
+        for (i, (col, rows)) in cols.iter_mut().zip(mix.chunks(half)).enumerate() {
+            egui::Grid::new(("instr_mix", i)).num_columns(5).striped(true).min_col_width(60.0).show(col, |ui| {
+                for header in ["Type", "Issued", "Share", "Resource stalls", "Data stalls"] {
+                    ui.strong(header);
+                }
+                ui.end_row();
+                for &(ref name, issued, resource, data) in rows {
+                    ui.label(*name);
+                    ui.label(si(issued as f64));
+                    let share = issued as f32 / total_issued.max(1) as f32;
+                    ui.add(egui::ProgressBar::new(share).desired_width(100.0).text(format!("{:.1}%", share * 100.0)));
+                    ui.label(si(resource as f64));
+                    ui.label(si(data as f64));
+                    ui.end_row();
+                }
+            });
         }
     });
 }

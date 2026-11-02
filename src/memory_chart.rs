@@ -330,6 +330,9 @@ pub fn show(ui: &mut Ui, run: &Run, selection: &mut Selection) {
                 });
             });
         }
+
+        ui.add_space(12.0);
+        crate::app::instruction_table(ui, run);
     });
 }
 
