@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod analysis;
 mod app;
 mod diagram;
@@ -87,7 +89,13 @@ fn main() -> anyhow::Result<()> {
     let args = parse_args()?;
 
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("Rustic Arches").with_inner_size([1600.0, 1000.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Rustic Arches")
+            .with_inner_size([1600.0, 1000.0])
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+                    .expect("bundled icon.png is a valid PNG"),
+            ),
         ..Default::default()
     };
 
