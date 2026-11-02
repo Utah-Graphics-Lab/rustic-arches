@@ -3,6 +3,14 @@ name = "RusticArches"
 version = "0.1.0"
 edition = "2024"
 
+# macOS app bundle, built on a Mac with `cargo bundle --release` (cargo install cargo-bundle).
+[package.metadata.bundle]
+name = "Rustic Arches"
+identifier = "com.rusticarches.RusticArches"
+icon = ["assets/icon.icns"]
+category = "public.app-category.developer-tools"
+short_description = "Live visualizer for Arches simulator runs"
+
 [dependencies]
 anyhow = "1.0.104"
 eframe = { version = "0.36.2", features = ["persistence"] }

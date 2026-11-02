@@ -20,6 +20,11 @@ Recordings can also be handled from the window:
 
 The window size and position, the tab, the Units metric, the Architecture overlay, **Highlight changes** and the File menu options are remembered between sessions. `--tab` overrides the remembered tab.
 
+### Building an app
+
+- **Windows**: `cargo build --release` gives `target\release\RusticArches.exe`, a single file with the app icon built in (see `build.rs`). Release builds open no console window.
+- **macOS**: `cargo install cargo-bundle` once, then `cargo bundle --release` on a Mac gives `target/release/bundle/osx/Rustic Arches.app`, using `assets/icon.icns`. A plain `cargo run` still shows the icon in the Dock.
+
 ## Views
 
 - **Charts**: chip-wide rates over time (bandwidth, hit rates, stalls, IPC, rays).
