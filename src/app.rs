@@ -1098,7 +1098,8 @@ fn chart(ui: &mut Ui, markers: &Marks, title: &str, unit: &str, lines: &[(&str, 
                 for &(name, series) in baseline {
                     plot.line(Line::new("", PlotPoints::Borrowed(&series.0)).color(series_color(name).gamma_multiply(0.8)).style(LineStyle::dashed_loose()));
                 }
-                for &(name, series) in lines {
+                // a level the architecture lacks (usually L3) has no points: leave it out of the legend
+                for &(name, series) in lines.iter().filter(|(_, s)| !s.0.is_empty()) {
                     plot.line(Line::new(name, PlotPoints::Borrowed(&series.0)).color(series_color(name)));
                 }
                 // unnamed, so they stay out of the legend
