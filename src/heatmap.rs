@@ -127,10 +127,15 @@ impl Timeline {
                 }
             }
             let image = ColorImage::new([cols.max(1), rows.max(1)], pixels);
-            match &mut self.texture {
-                Some(texture) => texture.set(image, TextureOptions::NEAREST),
-                None => self.texture = Some(ui.ctx().load_texture("unit-timeline", image, TextureOptions::NEAREST)),
-            }
+            let texture = match &mut self.texture {
+                Some(texture) => {
+                    texture.set(image.clone(), TextureOptions::NEAREST);
+                    texture
+                }
+                None => self.texture.insert(ui.ctx().load_texture("unit-timeline", image.clone(), TextureOptions::NEAREST)),
+            };
+            // for SVG exports of the timeline
+            crate::svg::remember_texture(ui.ctx(), texture.id(), std::sync::Arc::new(image));
             self.texture_columns = cols;
         }
 

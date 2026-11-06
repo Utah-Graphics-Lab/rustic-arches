@@ -11,6 +11,7 @@ use crate::net::{self, Event, Feed, Tagged};
 use crate::protocol::{self, Bookmark, Frame, Message};
 use crate::diagram::{DiagramView, Overlay};
 use crate::export;
+use crate::svg;
 use crate::frames::Frames;
 use crate::memory_chart;
 use crate::selection::Selection;
@@ -252,8 +253,26 @@ impl ArchesApp {
         self.report(result);
     }
 
-    fn png_dialog(&mut self, frame: &eframe::Frame, ctx: &egui::Context, request: snapshot::Request) {
-        if let Some(path) = png_dialog(frame, &snapshot::file_name(&self.stem(), &request.name)) {
+    /// "Export as…" on a chart: the file type picked in the dialog decides between a PNG screenshot and an SVG.
+    fn chart_dialog(&mut self, frame: &eframe::Frame, ctx: &egui::Context, request: snapshot::Request) {
+        let picked = file_dialog(frame)
+            .set_title("Export as")
+            .set_file_name(snapshot::file_name(&self.stem(), &request.name))
+            .add_filter("PNG image", &["png"])
+            .add_filter("SVG image", &["svg"])
+            .save_file();
+        let Some(mut path) = picked else { return };
+        if path.extension().is_none() {
+            path.set_extension("png");
+        }
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg")) {
+            // the chart's shapes are still in this frame's paint lists
+            let name = path.display().to_string();
+            let result = std::fs::write(&path, svg::render(ctx, request.layer, request.rect))
+                .map(|()| format!("saved {name}"))
+                .map_err(|e| format!("could not save {name}: {e}"));
+            self.report(result);
+        } else {
             snapshot::capture(ctx, path, request.rect);
         }
     }
@@ -841,7 +860,7 @@ impl eframe::App for ArchesApp {
                             .on_hover_text("Every heatmap metric and raw counter of every unit, over the interval or range on view, as CSV or JSON")
                             .clicked();
                         ui.separator();
-                        ui.weak("Right-click a chart, heatmap or the framebuffer to save it as PNG");
+                        ui.weak("Right-click a chart or heatmap to export it as PNG or SVG, or the framebuffer to save it as PNG");
                     });
                     ui.separator();
                     let label = if self.loading_baseline.is_some() { "Reading the baseline…" } else { "Compare with recording…" };
@@ -897,7 +916,7 @@ impl eframe::App for ArchesApp {
 
         // asked for from right-click menus while drawing
         if let Some(request) = snapshot::take_request(&ctx) {
-            self.png_dialog(frame, &ctx, request);
+            self.chart_dialog(frame, &ctx, request);
         }
         if std::mem::take(&mut self.save_frame) {
             self.frame_dialog(frame);

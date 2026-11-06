@@ -13,6 +13,7 @@ mod protocol;
 mod selection;
 mod snapshot;
 mod summary;
+mod svg;
 mod units;
 mod units_view;
 

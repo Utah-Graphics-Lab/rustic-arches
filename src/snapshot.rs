@@ -1,8 +1,9 @@
-//! "Save as PNG…" for charts and heatmaps: a right-click menu that saves a screenshot of the widget's area.
+//! "Export as…" for charts and heatmaps: a right-click menu that saves the widget's area, as a PNG screenshot
+//! or (see [`crate::svg`]) as SVG.
 
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{self, ColorImage, Context, Id, Rect, Response, Sense, Ui, UserData, ViewportCommand};
+use eframe::egui::{self, ColorImage, Context, Id, LayerId, Rect, Response, Sense, Ui, UserData, ViewportCommand};
 
 /// An area of the window to save, asked for this frame. The app shows the file dialog after the menu closes.
 #[derive(Clone)]
@@ -10,6 +11,8 @@ pub struct Request {
     pub rect: Rect,
     /// For the default file name, e.g. "Hit rate".
     pub name: String,
+    /// Where the widget was painted, for an SVG of it.
+    pub layer: LayerId,
 }
 
 /// Sent with the screenshot command and handed back with the image.
@@ -22,14 +25,15 @@ fn request_id() -> Id {
     Id::new("png-request")
 }
 
-/// Adds "Save as PNG…" to `response`'s right-click menu, saving `rect` (clipped to what is on screen).
+/// Adds "Export as…" (PNG or SVG) to `response`'s right-click menu, saving `rect` (clipped to what is on screen).
 pub fn menu(ui: &Ui, response: &Response, rect: Rect, name: &str) {
     let rect = rect.intersect(ui.clip_rect());
+    let layer = ui.layer_id();
     // hover-only widgets do not see right clicks
     let response = response.interact(Sense::click());
     response.context_menu(|ui| {
-        if ui.button("Save as PNG…").clicked() {
-            ui.ctx().data_mut(|d| d.insert_temp(request_id(), Request { rect, name: name.to_owned() }));
+        if ui.button("Export as…").on_hover_text("Save as PNG or SVG").clicked() {
+            ui.ctx().data_mut(|d| d.insert_temp(request_id(), Request { rect, name: name.to_owned(), layer }));
             ui.close();
         }
     });
