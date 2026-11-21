@@ -2,6 +2,8 @@
 
 mod analysis;
 mod app;
+mod bvh;
+mod bvh_view;
 mod diagram;
 mod export;
 mod frames;
@@ -35,7 +37,7 @@ OPTIONS:
     --record <FILE>          Save each incoming stream to FILE (FILE.2, FILE.3, ... for later runs)
     --replay <FILE>          Open a recorded stream at startup
     --replay-interval <MS>   Delay between replayed logging intervals [default: 20]
-    --tab <TAB>              Tab to open: charts, units, architecture or summary [default: the last one used]
+    --tab <TAB>              Tab to open: charts, units, architecture, summary or bvh [default: the last one used]
     -h, --help               Print this help
 
 Recordings can also be opened and saved from the File menu, or opened by dropping them on the window.
@@ -73,7 +75,8 @@ fn parse_args() -> anyhow::Result<Args> {
                     "units" => app::Tab::Units,
                     "architecture" => app::Tab::Architecture,
                     "summary" => app::Tab::Summary,
-                    other => bail!("unknown tab {other}; expected charts, units, architecture or summary"),
+                    "bvh" => app::Tab::Bvh,
+                    other => bail!("unknown tab {other}; expected charts, units, architecture, summary or bvh"),
                 })
             }
             "-h" | "--help" => {

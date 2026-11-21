@@ -10,6 +10,9 @@ Checks:
      (same formulas as src/model.rs).
   2. The streamed intervals sum to Arches' end-of-run totals.
   3. The last streamed framebuffer is pixel-identical to out.png.
+  4. BVH data (when HELLO has has_bvh): the topology is a consistent tree, one BVH_STATS follows each
+     STATS, per-node counters sum to the RT core totals, every pixel gets one query cost record, and
+     the sampled traces agree with their pixels' records.
 """
 
 import json
@@ -19,6 +22,7 @@ import sys
 import zlib
 
 HELLO, STATS, FRAME, DONE = 1, 2, 3, 4
+BVH, BVH_STATS = 6, 7  # 5 is RusticArches' bookmarks
 
 
 def read_stream(path):
@@ -97,6 +101,116 @@ def decode_png(path):
         rows.append(bytes(line))
         prev = line
     return width, height, rows
+
+
+def parse_bvh(p):
+    """BVH payload, layout in Arches' units/trax/bvh-probe.hpp."""
+    version, width, internal, leaves, stride = struct.unpack_from("<5I", p)
+    i, nodes = 20, []
+    for _ in range(internal + leaves):
+        parent, *box = struct.unpack_from("<I6f", p, i)
+        area, first_tri, tri_count, child_count = struct.unpack_from("<fIBB", p, i + 28)
+        i += 38
+        children = list(struct.unpack_from(f"<{child_count}I", p, i))
+        i += 4 * child_count
+        nodes.append({"parent": parent, "box": box, "area": area, "tris": tri_count, "children": children})
+    assert i == len(p), "trailing bytes in BVH"
+    return {"version": version, "width": width, "internal": internal, "leaves": leaves, "stride": stride, "nodes": nodes}
+
+
+def parse_bvh_stats(p):
+    (cycle, n), i = struct.unpack_from("<QI", p), 12
+    nodes = {}
+    for _ in range(n):
+        id_, *counts = struct.unpack_from("<8I", p, i)
+        nodes[id_] = counts  # visits, wasted, tri_tests, served memory/L1/L2/L3
+        i += 32
+    (n,), i = struct.unpack_from("<I", p, i), i + 4
+    rays = [struct.unpack_from("<IIHH", p, i + 12 * k) for k in range(n)]
+    i += 12 * n
+    (n,), i = struct.unpack_from("<I", p, i), i + 4
+    traces = []
+    for _ in range(n):
+        pixel, hit_leaf, length = struct.unpack_from("<3I", p, i)
+        traces.append((pixel, hit_leaf, list(struct.unpack_from(f"<{length}I", p, i + 12))))
+        i += 12 + 4 * length
+    assert i == len(p), "trailing bytes in BVH_STATS"
+    return {"cycle": cycle, "nodes": nodes, "rays": rays, "traces": traces}
+
+
+def check_bvh(c, messages, hello, stats):
+    bvh = next((parse_bvh(p) for t, p in messages if t == BVH), None)
+    c.equal("BVH message present", bvh is not None, True)
+    if bvh is None:
+        return
+    nodes, internal = bvh["nodes"], bvh["internal"]
+    c.equal("BVH root has no parent", nodes[0]["parent"], 0xFFFFFFFF)
+    c.equal("BVH nodes without a parent", sum(1 for n in nodes[1:] if n["parent"] == 0xFFFFFFFF), 0)
+    bad_links = bad_boxes = 0
+    for id_, n in enumerate(nodes):
+        for ch in n["children"]:
+            bad_links += nodes[ch]["parent"] != id_
+            # a child box is quantized against its parent's exact box, so it may poke out of the parent's own
+            # (grandparent-quantized) box by one quantization step: a power of two of at most extent / 127.5
+            cb, pb = nodes[ch]["box"], n["box"]
+            slack = [max(pb[k + 3] - pb[k], 1e-6) / 127.5 for k in range(3)]
+            bad_boxes += any(cb[k] < pb[k] - slack[k] or cb[k + 3] > pb[k + 3] + slack[k] for k in range(3))
+        if id_ < internal:
+            bad_links += len(n["children"]) == 0 or len(n["children"]) > bvh["width"]
+    c.equal("BVH parent/child links inconsistent", bad_links, 0)
+    c.equal("BVH child boxes outside their parent", bad_boxes, 0)
+    c.equal("BVH leaves with no triangles", sum(1 for n in nodes[internal:] if n["tris"] == 0), 0)
+
+    # one BVH_STATS right after each STATS
+    order = [t for t, _ in messages if t in (STATS, BVH_STATS)]
+    c.equal("BVH_STATS follows every STATS", order, [STATS, BVH_STATS] * len(stats))
+    intervals = [parse_bvh_stats(p) for t, p in messages if t == BVH_STATS]
+    for s, b in zip(stats, intervals):
+        c.equal(f"cycle {s['cycle']} BVH_STATS cycle", b["cycle"], s["cycle"])
+
+    def node_total(field, ids):
+        return sum(b["nodes"][i][field] for b in intervals for i in b["nodes"] if i in ids)
+
+    inner, leaf = range(0, internal), range(internal, len(nodes))
+    # visits are counted when the fetch is issued, the RT core logs when intersection retires, so only totals match
+    c.equal("total internal node visits = RT nodes", node_total(0, inner), sum(s["rtc"]["nodes"] for s in stats))
+    c.equal("total leaf visits = RT strips", node_total(0, leaf), sum(s["rtc"]["strips"] for s in stats))
+    c.equal("total triangle tests = RT tris", node_total(2, leaf), sum(s["rtc"]["tris"] for s in stats))
+    c.equal("triangle tests on internal nodes", node_total(2, inner), 0)
+    wasted_over = sum(1 for i in range(len(nodes)) if sum(b["nodes"].get(i, [0, 0])[1] for b in intervals) > sum(b["nodes"].get(i, [0])[0] for b in intervals))
+    c.equal("nodes with more wasted visits than visits", wasted_over, 0)
+    # each fetch is split into 32 B sectors and each sector is served by exactly one level: internal nodes are
+    # 64 B (2 sectors), leaf blocks a fixed whole number of sectors
+    served_inner = sum(sum(b["nodes"][i][3:7]) for b in intervals for i in b["nodes"] if i < internal)
+    served_leaf = sum(sum(b["nodes"][i][3:7]) for b in intervals for i in b["nodes"] if i >= internal)
+    c.equal("internal node sectors served = 2 x visits", served_inner, 2 * node_total(0, inner))
+    leaf_visits = node_total(0, leaf)
+    c.equal("leaf sectors served = whole sectors per visit", leaf_visits and served_leaf % leaf_visits, 0)
+
+    # per-pixel query cost: every pixel exactly once, and the counts add up to the node visits
+    rays = [r for b in intervals for r in b["rays"]]
+    w, h = hello["framebuffer_width"], hello["framebuffer_height"]
+    c.equal("ray records", len(rays), w * h)
+    c.equal("distinct pixels in ray records", len({r[0] for r in rays}), w * h)
+    c.equal("ray records' internal visits = node visits", sum(r[2] for r in rays), node_total(0, inner))
+    c.equal("ray records' leaf visits = leaf visits", sum(r[3] for r in rays), node_total(0, leaf))
+    c.equal("hit records whose leaf is not a leaf", sum(1 for r in rays if r[1] != 0xFFFFFFFF and r[1] < internal), 0)
+
+    # sampled traces agree with their pixel's record
+    by_pixel = {r[0]: r for r in rays}
+    traces = [t for b in intervals for t in b["traces"]]
+    stride = bvh["stride"]
+    c.equal("trace count", len(traces), ((w + stride - 1) // stride) * ((h + stride - 1) // stride))
+    mismatched = 0
+    for pixel, hit_leaf, ids in traces:
+        r = by_pixel.get(pixel)
+        leaves = sum(1 for i in ids if i >= internal)
+        mismatched += r is None or r[1] != hit_leaf or r[3] != leaves or r[2] != len(ids) - leaves
+        mismatched += hit_leaf != 0xFFFFFFFF and hit_leaf not in ids
+        mismatched += pixel % w % stride != 0 or pixel // w % stride != 0
+    c.equal("traces disagreeing with their ray record", mismatched, 0)
+    print(f"BVH: {internal} internal nodes, {bvh['leaves']} leaves, {len(rays)} rays, {len(traces)} traces, "
+          f"{sum(1 for r in rays if r[1] != 0xFFFFFFFF)} hits")
 
 
 class Checker:
@@ -236,6 +350,10 @@ def main(stream_path, log_path, png_path=None):
         streamed = [pixels[y * w * 4 : (y + 1) * w * 4] for y in range(h)][::-1]
         diff = sum(1 for a, b in zip(streamed, rows) if a != b)
         c.equal("final frame rows differing from out.png", diff, 0)
+
+    # 4. BVH treemap data
+    if hello.get("has_bvh"):
+        check_bvh(c, messages, hello, stats)
 
     print(f"{len(stats)} intervals, {len(frames)} frames, {c.checks} checks")
     for f in c.failures[:40]:

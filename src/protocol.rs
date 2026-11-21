@@ -8,6 +8,8 @@ use std::io::{self, Read};
 use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::bvh;
+
 pub const HELLO: u8 = 1;
 pub const STATS: u8 = 2;
 pub const FRAME: u8 = 3;
@@ -15,6 +17,10 @@ pub const DONE: u8 = 4;
 /// Written by RusticArches, not Arches: the run's bookmarks, appended to its recording whenever they
 /// change. The last one in a file is the current list.
 pub const BOOKMARKS: u8 = 5;
+/// BVH topology for the treemap, sent once after a HELLO with `has_bvh`.
+pub const BVH: u8 = 6;
+/// Per-node, per-pixel and trace data for the interval of the STATS just before it.
+pub const BVH_STATS: u8 = 7;
 
 /// Guards against a corrupt length prefix allocating gigabytes.
 const MAX_MESSAGE_LEN: u32 = 512 << 20;
@@ -35,6 +41,8 @@ pub struct Hello {
     pub framebuffer_width: u32,
     pub framebuffer_height: u32,
     pub has_rt_core: u32,
+    /// BVH and BVH_STATS messages follow (Arches' `--bvh-stream`, needs an RT core).
+    pub has_bvh: u32,
     /// How many TMs (and so L1d caches) share one L2.
     pub tms_per_l2: u32,
     /// The simulated architecture, as recorded where Arches constructs its units.
@@ -250,6 +258,8 @@ pub enum Message {
     Frame(Frame),
     Done(Done),
     Bookmarks(Vec<Bookmark>),
+    Bvh(Box<bvh::Topology>),
+    BvhStats(Box<bvh::Interval>),
 }
 
 /// A note pinned to a cycle of the run.
@@ -295,6 +305,8 @@ pub fn decode(ty: u8, payload: &[u8]) -> anyhow::Result<Option<Message>> {
         STATS => Message::Stats(Box::new(serde_json::from_slice(payload).context("STATS")?)),
         DONE => Message::Done(serde_json::from_slice(payload).context("DONE")?),
         BOOKMARKS => Message::Bookmarks(serde_json::from_slice(payload).context("BOOKMARKS")?),
+        BVH => Message::Bvh(Box::new(bvh::Topology::decode(payload).context("BVH")?)),
+        BVH_STATS => Message::BvhStats(Box::new(bvh::Interval::decode(payload).context("BVH_STATS")?)),
         FRAME => {
             if payload.len() < 16 {
                 bail!("FRAME too short");

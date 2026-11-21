@@ -6,3 +6,4 @@
 *.arches
 *.arches.*
 run.log*
+*.pyc

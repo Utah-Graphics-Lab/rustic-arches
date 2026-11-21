@@ -8,6 +8,7 @@ use std::path::Path;
 
 use anyhow::Context as _;
 
+use crate::bvh::BvhRun;
 use crate::protocol::{self, Bookmark, CacheConfig, CacheLog, Done, Hello, Message, Stats};
 use crate::units::{ChipLog, UnitHistory};
 
@@ -61,6 +62,8 @@ pub struct Run {
     pub units: UnitHistory,
     /// Sorted by cycle.
     pub bookmarks: Vec<Bookmark>,
+    /// Treemap data, when Arches streams it.
+    pub bvh: Option<BvhRun>,
 }
 
 /// A second run loaded to compare against the one on screen.
@@ -114,6 +117,7 @@ impl Run {
                     list.sort_by_key(|b| b.cycle);
                     run.bookmarks = list;
                 }
+                (Some(message @ (Message::Bvh(_) | Message::BvhStats(_))), Some(run)) => run.ingest_bvh(message),
                 _ => {}
             }
         }
@@ -182,6 +186,21 @@ impl Run {
 
         self.intervals += 1;
         self.last = Some(stats);
+    }
+
+    /// Takes a BVH or BVH_STATS message; anything else is ignored.
+    pub fn ingest_bvh(&mut self, message: Message) {
+        match message {
+            Message::Bvh(topology) => {
+                self.bvh = Some(BvhRun::new(*topology, self.hello.framebuffer_width, self.hello.framebuffer_height));
+            }
+            Message::BvhStats(interval) => {
+                if let Some(bvh) = &mut self.bvh {
+                    bvh.ingest(*interval);
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn cycle(&self) -> u64 {

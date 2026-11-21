@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::model::{Baseline, CACHE_LEVELS, Run, Series};
 use crate::net::{self, Event, Feed, Tagged};
 use crate::protocol::{self, Bookmark, Frame, Message};
+use crate::bvh_view::{AreaMetric, BvhView, ColorMetric};
 use crate::diagram::{DiagramView, Overlay};
 use crate::export;
 use crate::svg;
@@ -41,6 +42,8 @@ struct Settings {
     mark_outliers: bool,
     diagram_overlay: Overlay,
     show_changes: bool,
+    bvh_area: AreaMetric,
+    bvh_color: ColorMetric,
 }
 
 impl Default for Settings {
@@ -54,6 +57,8 @@ impl Default for Settings {
             mark_outliers: true,
             diagram_overlay: DiagramView::default().overlay,
             show_changes: false,
+            bvh_area: BvhView::default().area,
+            bvh_color: BvhView::default().color,
         }
     }
 }
@@ -111,6 +116,7 @@ pub struct ArchesApp {
     tab: Tab,
     units_view: UnitsView,
     diagram_view: DiagramView,
+    bvh_view: BvhView,
     /// Interval shown by the Units and Architecture tabs.
     selection: Selection,
     /// The bookmarks changed since they were last appended to the recording.
@@ -133,6 +139,7 @@ pub enum Tab {
     Units,
     Architecture,
     Summary,
+    Bvh,
 }
 
 impl ArchesApp {
@@ -169,6 +176,12 @@ impl ArchesApp {
                 view
             },
             diagram_view: DiagramView { overlay: settings.diagram_overlay },
+            bvh_view: {
+                let mut view = BvhView::default();
+                view.area = settings.bvh_area;
+                view.color = settings.bvh_color;
+                view
+            },
             selection: Selection::default(),
             bookmarks_dirty: false,
             bookmarks_edited: false,
@@ -339,6 +352,8 @@ impl ArchesApp {
             units_metric: self.units_view.metric,
             mark_outliers: self.units_view.mark_outliers,
             diagram_overlay: self.diagram_view.overlay,
+            bvh_area: self.bvh_view.area,
+            bvh_color: self.bvh_view.color,
             show_changes: self.frames.show_changes,
         }
     }
@@ -486,6 +501,7 @@ impl ArchesApp {
             Message::Hello(hello) => {
                 self.run = Some(Run::new(*hello));
                 self.units_view.reset();
+                self.bvh_view.reset();
                 self.selection = Selection::default();
                 self.frames = Frames::default();
                 self.bookmarks_dirty = false;
@@ -508,6 +524,11 @@ impl ArchesApp {
                 None => self.note("STATS before HELLO, ignored".to_owned()),
             },
             Message::Frame(frame) => self.add_frame(frame),
+            message @ (Message::Bvh(_) | Message::BvhStats(_)) => {
+                if let Some(run) = &mut self.run {
+                    run.ingest_bvh(message);
+                }
+            }
             Message::Done(done) => {
                 if let Some(run) = &mut self.run {
                     if matches!(self.source, Some(Source::Live { .. })) {
@@ -739,6 +760,9 @@ impl ArchesApp {
             ui.selectable_value(&mut self.tab, Tab::Charts, "Charts");
             // Units and Architecture are hidden for now; still reachable with --tab
             ui.selectable_value(&mut self.tab, Tab::Summary, "Summary");
+            if run.hello.has_bvh != 0 || run.bvh.is_some() {
+                ui.selectable_value(&mut self.tab, Tab::Bvh, "BVH");
+            }
         });
         ui.separator();
 
@@ -762,6 +786,7 @@ impl ArchesApp {
             }
             Tab::Architecture => self.diagram_view.show(ui, run, &mut self.selection),
             Tab::Summary => memory_chart::show(ui, run, &mut self.selection),
+            Tab::Bvh => self.bvh_view.show(ui, run, &mut self.selection),
         }
     }
 
