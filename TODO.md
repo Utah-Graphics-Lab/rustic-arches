@@ -50,5 +50,15 @@ Based on Madan & Nobre, [Visualizing Query Traversals Over Bounding Volume Hiera
 - [x] Hovering a treemap cell highlights the traced pixels by how often their rays fetched that node
 - [ ] Keep BVH and trace data in saved recordings and include them in export
 
-### Later
-- [ ] 3D mesh viewport linked to the treemap (Arches sends the mesh once): hover a node to highlight its triangles, color visited triangles by traversal order
+### 3D mesh viewport
+- [x] Arches: MESH message sent once after the BVH topology: triangles in BVH order, positions quantized to 16 bits over the scene bounds, plus the camera (position, target, up, field of view)
+- [x] Decode the mesh and camera; keep them in recordings (recordings store the raw stream, so MESH is kept as is)
+- [x] wgpu renderer into an offscreen texture shown as an egui image (4x MSAA, reversed depth): vertex buffer uploaded once, depth buffer, per-triangle highlight buffer, flat shading
+- [x] BVH tab layout: 3D view on the left; pixel grid over the treemap on the right, with a draggable divider; legend and node panel in a collapsible box over the 3D view
+- [x] Camera starts at Arches' view; drag to orbit, scroll to zoom, right-drag or shift-drag to pan, double-click to return to Arches' view
+- [x] Hovering a treemap cell lights up that node's triangles and dims the rest; nothing is highlighted otherwise
+- [x] Trace mode: color the visited leaves' triangles by traversal order and draw the ray to its hit
+- [x] Hovering a traced pixel in the pixel grid draws its ray
+- [x] Shift-clicking a node (or double-clicking a leaf) in the treemap frames its triangles in the 3D view and keeps them filled until the treemap moves to another node or the view returns to Arches' camera
+- [x] Draw Arches' camera frustum and image plane when orbited away from it (cyan, 2.5 px lines)
+- [x] Unlit triangles drawn as a wireframe; only highlighted triangles are filled; wires fade into the background with distance

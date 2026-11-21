@@ -22,7 +22,7 @@ import sys
 import zlib
 
 HELLO, STATS, FRAME, DONE = 1, 2, 3, 4
-BVH, BVH_STATS = 6, 7  # 5 is RusticArches' bookmarks
+BVH, BVH_STATS, MESH = 6, 7, 8  # 5 is RusticArches' bookmarks
 
 
 def read_stream(path):
@@ -138,6 +138,71 @@ def parse_bvh_stats(p):
     return {"cycle": cycle, "nodes": nodes, "rays": rays, "traces": traces}
 
 
+def parse_mesh(p):
+    """MESH payload: camera basis, vertex bounds, triangles in leaf order with u16-quantized vertices."""
+    version, *f = struct.unpack_from("<I18f", p)
+    (count,) = struct.unpack_from("<I", p, 76)
+    lo, hi = f[12:15], f[15:18]
+    q = struct.unpack_from(f"<{count * 9}H", p, 80)
+    assert 80 + 18 * count == len(p), "trailing bytes in MESH"
+    scale = [(hi[k] - lo[k]) / 65535.0 for k in range(3)]
+    tris = [[[lo[k] + q[t * 9 + v * 3 + k] * scale[k] for k in range(3)] for v in range(3)] for t in range(count)]
+    return {"version": version, "position": f[0:3], "x": f[3:6], "y": f[6:9], "z": f[9:12], "lo": lo, "hi": hi,
+            "scale": scale, "tris": tris}
+
+
+def ray_hits(o, d, tri, eps=1e-3):
+    """Moller-Trumbore with a little slack in barycentrics, for quantized vertices."""
+    sub = lambda a, b: [a[k] - b[k] for k in range(3)]
+    cross = lambda a, b: [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    dot = lambda a, b: sum(a[k] * b[k] for k in range(3))
+    e1, e2 = sub(tri[1], tri[0]), sub(tri[2], tri[0])
+    pv = cross(d, e2)
+    det = dot(e1, pv)
+    if abs(det) < 1e-12:
+        return False
+    tv = sub(o, tri[0])
+    u = dot(tv, pv) / det
+    qv = cross(tv, e1)
+    v = dot(d, qv) / det
+    return u >= -eps and v >= -eps and u + v <= 1 + eps and dot(e2, qv) / det > 0
+
+
+def check_mesh(c, messages, bvh, intervals, w, h):
+    mesh = next((parse_mesh(p) for t, p in messages if t == MESH), None)
+    c.equal("MESH message present", mesh is not None, True)
+    if mesh is None:
+        return
+    types = [t for t, _ in messages]
+    c.equal("MESH right after BVH", types.index(MESH), types.index(BVH) + 1)
+    nodes, internal = bvh["nodes"], bvh["internal"]
+    c.equal("MESH triangles = leaves' triangles", len(mesh["tris"]), sum(n["tris"] for n in nodes[internal:]))
+    # leaf l's triangles follow leaf l-1's; leaf boxes are conservative, so vertices lie inside up to one
+    # vertex quantization step
+    first, outside = [], 0
+    at = 0
+    for n in nodes[internal:]:
+        first.append(at)
+        for tri in mesh["tris"][at:at + n["tris"]]:
+            outside += any(not (n["box"][k] - 2 * mesh["scale"][k] <= v[k] <= n["box"][k + 3] + 2 * mesh["scale"][k]) for v in tri for k in range(3))
+        at += n["tris"]
+    c.equal("MESH triangles outside their leaf's box", outside, 0)
+    # the camera: each traced hit's ray, rebuilt from the pixel, goes through a triangle of its hit leaf
+    missed = hits = 0
+    for b in intervals:
+        for pixel, hit_leaf, _ in b["traces"]:
+            if hit_leaf == 0xFFFFFFFF:
+                continue
+            hits += 1
+            u, v = (pixel % w + 0.5) / w - 0.5, (pixel // w + 0.5) / h - 0.5
+            d = [mesh["x"][k] * u + mesh["y"][k] * v - mesh["z"][k] for k in range(3)]
+            l = hit_leaf - internal
+            tris = mesh["tris"][first[l]:first[l] + nodes[hit_leaf]["tris"]]
+            missed += not any(ray_hits(mesh["position"], d, t) for t in tris)
+    c.equal("traced hits whose ray misses its hit leaf's triangles", missed, 0)
+    print(f"MESH: {len(mesh['tris'])} triangles, camera at {[round(x, 3) for x in mesh['position']]}, {hits} traced hits checked")
+
+
 def check_bvh(c, messages, hello, stats):
     bvh = next((parse_bvh(p) for t, p in messages if t == BVH), None)
     c.equal("BVH message present", bvh is not None, True)
@@ -209,6 +274,7 @@ def check_bvh(c, messages, hello, stats):
         mismatched += hit_leaf != 0xFFFFFFFF and hit_leaf not in ids
         mismatched += pixel % w % stride != 0 or pixel // w % stride != 0
     c.equal("traces disagreeing with their ray record", mismatched, 0)
+    check_mesh(c, messages, bvh, intervals, w, h)
     print(f"BVH: {internal} internal nodes, {bvh['leaves']} leaves, {len(rays)} rays, {len(traces)} traces, "
           f"{sum(1 for r in rays if r[1] != 0xFFFFFFFF)} hits")
 

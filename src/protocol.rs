@@ -21,6 +21,8 @@ pub const BOOKMARKS: u8 = 5;
 pub const BVH: u8 = 6;
 /// Per-node, per-pixel and trace data for the interval of the STATS just before it.
 pub const BVH_STATS: u8 = 7;
+/// Camera and triangles for the 3D view, sent once right after BVH.
+pub const MESH: u8 = 8;
 
 /// Guards against a corrupt length prefix allocating gigabytes.
 const MAX_MESSAGE_LEN: u32 = 512 << 20;
@@ -260,6 +262,7 @@ pub enum Message {
     Bookmarks(Vec<Bookmark>),
     Bvh(Box<bvh::Topology>),
     BvhStats(Box<bvh::Interval>),
+    Mesh(Box<bvh::Mesh>),
 }
 
 /// A note pinned to a cycle of the run.
@@ -307,6 +310,7 @@ pub fn decode(ty: u8, payload: &[u8]) -> anyhow::Result<Option<Message>> {
         BOOKMARKS => Message::Bookmarks(serde_json::from_slice(payload).context("BOOKMARKS")?),
         BVH => Message::Bvh(Box::new(bvh::Topology::decode(payload).context("BVH")?)),
         BVH_STATS => Message::BvhStats(Box::new(bvh::Interval::decode(payload).context("BVH_STATS")?)),
+        MESH => Message::Mesh(Box::new(bvh::Mesh::decode(payload).context("MESH")?)),
         FRAME => {
             if payload.len() < 16 {
                 bail!("FRAME too short");

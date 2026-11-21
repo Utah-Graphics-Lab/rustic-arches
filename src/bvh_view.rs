@@ -13,9 +13,13 @@ use crate::bvh::{Aggregate, BvhRun, NONE, SERVED_LABELS, Topology, TraceSummary}
 use crate::heatmap;
 use crate::model::Run;
 use crate::selection::Selection;
+use crate::viewport::{Line, Scene, Viewport};
 
 /// Height of the strip at the top that stands for the zoomed-in node.
 const HEADER: f32 = 22.0;
+/// Arches' camera frustum in the 3D view: a hue nothing else there uses.
+const FRUSTUM: Color32 = Color32::from_rgb(80, 210, 255);
+
 /// Gap between neighboring cells.
 const GAP: f32 = 2.0;
 /// Hover highlight, the paper's yellow.
@@ -131,6 +135,18 @@ enum AggKey {
 pub struct BvhView {
     pub area: AreaMetric,
     pub color: ColorMetric,
+    /// Share of the width the pixel grid and treemap column gets next to the 3D view.
+    pub split: f32,
+    viewport: Viewport,
+    /// Traced pixel under the pointer in the pixel grid, whose ray the 3D view draws.
+    hover_pixel: Option<u32>,
+    /// Node shift-clicked (or leaf double-clicked) in the treemap: framed in the 3D view (`request`, applied
+    /// next frame), its triangles kept filled until the treemap moves to another node (`framed_root` is the
+    /// node on view when it was framed) or the view goes back to Arches' camera.
+    /// filled there until the view goes back to Arches' camera.
+    frame_request: Option<u32>,
+    framed: Option<u32>,
+    framed_root: u32,
     /// Root of the subtree on view.
     root: u32,
     /// Traced pixel whose traversal is shown.
@@ -177,6 +193,12 @@ impl Default for BvhView {
         Self {
             area: AreaMetric::SurfaceArea,
             color: ColorMetric::Visits,
+            split: 0.4,
+            viewport: Viewport::default(),
+            hover_pixel: None,
+            frame_request: None,
+            framed: None,
+            framed_root: 0,
             root: 0,
             pixel: None,
             hovered: None,
@@ -194,10 +216,12 @@ impl Default for BvhView {
 impl BvhView {
     /// For a new run: back to the root and aggregate mode, keeping the metric choices.
     pub fn reset(&mut self) {
-        *self = Self { area: self.area, color: self.color, ..Default::default() };
+        let mut viewport = std::mem::take(&mut self.viewport);
+        viewport.reset();
+        *self = Self { area: self.area, color: self.color, split: self.split, viewport, ..Default::default() };
     }
 
-    pub fn show(&mut self, ui: &mut Ui, run: &Run, selection: &mut Selection) {
+    pub fn show(&mut self, ui: &mut Ui, run: &Run, selection: &mut Selection, render_state: Option<&eframe::egui_wgpu::RenderState>) {
         let Some(bvh) = &run.bvh else {
             ui.label(if run.hello.has_bvh != 0 {
                 "Waiting for the BVH…"
@@ -302,20 +326,186 @@ impl BvhView {
         let mut new_root = None;
         ui.horizontal_top(|ui| {
             let width = (ui.available_width() - side - ui.spacing().item_spacing.x).max(100.0);
-            let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
-            new_root = self.treemap(ui, rect, &response, bvh);
+            let Some(mesh) = &bvh.mesh else {
+                let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+                new_root = self.treemap(ui, rect, &response, bvh);
+                self.side_panel(ui, bvh, span, side);
+                return;
+            };
+
+            // 3D view | divider | pixel grid over the treemap
+            ui.spacing_mut().item_spacing.x = 0.0;
+            const DIVIDER: f32 = 8.0;
+            let shared = (ui.available_width() - DIVIDER).max(300.0);
+            let column = (shared * self.split).clamp(200.0, shared - 150.0);
+
+            if let Some(node) = self.frame_request {
+                // bounds of every triangle under the node
+                let (mut min, mut max) = ([f32::MAX; 3], [f32::MIN; 3]);
+                let mut any = false;
+                for leaf in subtree_leaves(topology, node) {
+                    let tris = mesh.leaf_triangles(topology, leaf);
+                    for v in &mesh.vertices[tris.start * 3..tris.end * 3] {
+                        any = true;
+                        min = std::array::from_fn(|k| min[k].min(v[k]));
+                        max = std::array::from_fn(|k| max[k].max(v[k]));
+                    }
+                }
+                // kept until the view has a camera to move
+                if !any || self.viewport.frame(min, max) {
+                    self.frame_request = None;
+                    self.framed = any.then_some(node);
+                    self.framed_root = self.root;
+                }
+            }
+            if self.viewport.at_home() || self.framed_root != self.root {
+                self.framed = None;
+            }
+            let scene = self.scene(ui, bvh, mesh);
+            // the viewport is taken out while the colors closure reads the rest of the view
+            let mut viewport = std::mem::take(&mut self.viewport);
+            let visuals = ui.visuals().clone();
+            let view_rect = viewport.show(ui, render_state, vec2(shared - column, height), scene, || self.triangle_colors(&visuals, bvh, mesh));
+            self.viewport = viewport;
+            self.details_box(ui, bvh, view_rect);
+
+            let (divider, drag) = ui.allocate_exact_size(vec2(DIVIDER, height), Sense::drag());
+            let drag = drag.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+            if drag.dragged() {
+                self.split = ((column - drag.drag_delta().x) / shared).clamp(0.15, 0.85);
+            }
+            let stroke = if drag.hovered() || drag.dragged() { ui.visuals().widgets.hovered.fg_stroke } else { ui.visuals().widgets.noninteractive.bg_stroke };
+            ui.painter().vline(divider.center().x, divider.y_range(), stroke);
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.set_width(column);
+                let end = span.map_or(u64::MAX, |(_, end)| end);
+                self.pixel_grid(ui, bvh, end, column, height * 0.4);
+                ui.add_space(4.0);
+                let size = vec2(column, ui.available_height().max(150.0));
+                let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+                new_root = self.treemap(ui, rect, &response, bvh);
+            });
+        });
+        if let Some(root) = new_root {
+            self.root = root;
+        }
+    }
+
+    /// Legend and node panel in a collapsible box over the 3D view's top-left corner.
+    fn details_box(&mut self, ui: &Ui, bvh: &BvhRun, view: Rect) {
+        egui::Area::new(egui::Id::new("bvh-details"))
+            .fixed_pos(view.min + vec2(8.0, 8.0))
+            .constrain_to(view)
+            .order(egui::Order::Middle)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_max_width(SIDE_WIDTH);
+                    egui::CollapsingHeader::new(RichText::new("Details").strong()).id_salt("bvh-details-open").default_open(true).show(ui, |ui| {
+                        self.legend(ui);
+                        ui.separator();
+                        self.node_panel(ui, bvh);
+                    });
+                });
+            });
+    }
+
+    /// Pixel grid, legend and node panel, to the right, for runs without a mesh.
+    fn side_panel(&mut self, ui: &mut Ui, bvh: &BvhRun, span: Option<(u64, u64)>, side: f32) {
+        {
             ui.vertical(|ui| {
                 ui.set_width(side);
                 let end = span.map_or(u64::MAX, |(_, end)| end);
-                self.pixel_grid(ui, bvh, end, side);
+                self.pixel_grid(ui, bvh, end, side, 240.0);
                 ui.separator();
                 self.legend(ui);
                 ui.separator();
                 self.node_panel(ui, bvh);
             });
-        });
-        if let Some(root) = new_root {
-            self.root = root;
+        }
+    }
+
+    /// One sRGBA color per triangle: the hovered node's subtree filled, the trace's visited leaves filled
+    /// by traversal order, everything else a wireframe.
+    fn triangle_colors(&self, visuals: &egui::Visuals, bvh: &BvhRun, mesh: &crate::bvh::Mesh) -> Vec<u32> {
+        let topology = &bvh.topology;
+        // alpha 255 fills a triangle, 0 draws it as a wireframe
+        let filled = |c: Color32| u32::from_le_bytes([c.r(), c.g(), c.b(), 255]);
+        let wire = Color32::from_gray(if visuals.dark_mode { 175 } else { 120 }).lerp_to_gamma(visuals.extreme_bg_color, 0.5);
+        let trace = self.trace();
+        let lit = self.hovered.filter(|&id| (id as usize) < topology.len());
+        let mut colors = vec![u32::from_le_bytes([wire.r(), wire.g(), wire.b(), 0]); mesh.triangles()];
+        let mut paint = |leaf: u32, color: Color32| {
+            for t in mesh.leaf_triangles(topology, leaf) {
+                colors[t] = filled(color);
+            }
+        };
+        for node in [self.framed.filter(|&id| (id as usize) < topology.len()), lit].into_iter().flatten() {
+            for leaf in subtree_leaves(topology, node) {
+                paint(leaf, HOVER);
+            }
+        }
+        if let Some(t) = trace {
+            for (&leaf, visits) in &t.leaf_visits {
+                if topology.is_leaf(leaf)
+                    && let Some(&k) = visits.first()
+                {
+                    paint(leaf, heatmap::color(Some((t.leaves - k) as f32), self.scale, visuals.dark_mode));
+                }
+            }
+        }
+        colors
+    }
+
+    /// What the 3D view shows: triangles lit for the hovered node or colored by the trace, and rays.
+    fn scene<'a>(&self, ui: &Ui, bvh: &'a BvhRun, mesh: &'a crate::bvh::Mesh) -> Scene<'a> {
+        let topology = &bvh.topology;
+        let visuals = ui.visuals();
+        let dark = visuals.dark_mode;
+        let trace = self.trace();
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (self.hovered, self.framed, trace.map(|t| (self.pixel, t.leaves, t.hit_leaf)), dark, mesh.triangles()).hash(&mut h);
+            self.scale.0.to_bits().hash(&mut h);
+            self.scale.1.to_bits().hash(&mut h);
+            h.finish()
+        };
+
+        let mut lines = Vec::new();
+        if !self.viewport.at_home() {
+            lines.extend(Viewport::frustum(mesh, FRUSTUM));
+        }
+        let diagonal = {
+            let d: [f32; 3] = std::array::from_fn(|k| mesh.bounds[1][k] - mesh.bounds[0][k]);
+            (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+        };
+        let mut ray = |pixel: u32, color: Color32| {
+            let (x, y) = bvh.pixel_xy(pixel);
+            let camera = &mesh.camera;
+            let dir = camera.ray_direction(x, y, bvh.width, bvh.height);
+            let hit_leaf = bvh.traces.get(&pixel).map_or(NONE, |t| t.hit_leaf);
+            let length = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt().max(1e-9);
+            let t = (hit_leaf != NONE && topology.is_leaf(hit_leaf))
+                .then(|| mesh.intersect(camera.position, dir, mesh.leaf_triangles(topology, hit_leaf)))
+                .flatten()
+                .unwrap_or(diagonal / length);
+            let to = std::array::from_fn(|k| camera.position[k] + dir[k] * t);
+            lines.push(Line { from: camera.position, to, color });
+        };
+        if let Some(pixel) = self.pixel {
+            ray(pixel, visuals.strong_text_color());
+        }
+        if let Some(pixel) = self.hover_pixel.filter(|&p| Some(p) != self.pixel) {
+            ray(pixel, HOVER);
+        }
+
+        Scene {
+            mesh,
+            mesh_id: mesh.vertices.as_ptr() as usize ^ mesh.vertices.len(),
+            colors_key: key,
+            lines,
         }
     }
 
@@ -483,6 +673,7 @@ impl BvhView {
                 (false, false) => Some("Click to show its children"),
                 (false, true) => Some("A leaf: the end of the tree"),
             };
+            let frame_hint = bvh.mesh.as_ref().map(|_| if topology.is_leaf(cell.id) && !cell.header { "Double-click or shift-click to frame its triangles in the 3D view" } else { "Shift-click to frame its triangles in the 3D view" });
             // a pointing hand where a click does something; leaves (and the root strip at the top) keep the arrow
             let clickable = if cell.header { cell.id != 0 } else { !topology.is_leaf(cell.id) };
             if clickable {
@@ -494,7 +685,18 @@ impl BvhView {
                 if let Some(hint) = hint {
                     ui.weak(hint);
                 }
+                if let Some(hint) = frame_hint {
+                    ui.weak(hint);
+                }
             });
+            let shift = ui.input(|i| i.modifiers.shift);
+            let frame = (response.clicked() && shift) || (response.double_clicked() && !cell.header && topology.is_leaf(cell.id));
+            if frame && bvh.mesh.is_some() {
+                // the 3D view was drawn before the treemap this frame; it frames the node on the next
+                self.frame_request = Some(cell.id);
+                ui.ctx().request_repaint();
+                return None;
+            }
             if response.clicked() {
                 return match cell.header {
                     true => Some(topology.nodes[cell.id as usize].parent).filter(|&p| p != NONE),
@@ -570,10 +772,16 @@ impl BvhView {
         let node = &topology.nodes[id as usize];
         let leaf = topology.is_leaf(id);
         ui.label(RichText::new(if self.hovered.is_some() { "Hovered node" } else { "Node on view" }).strong());
-        egui::Grid::new("bvh-node").num_columns(2).striped(true).show(ui, |ui| {
+        // the label column is sized up front: a grid learns its widths a frame late, and rows change with
+        // the hovered node and mode, so labels would otherwise run into values until the next repaint
+        let label_width = ["Box surface area", "Closest hit inside", "Served by DRAM", "Triangle tests"]
+            .iter()
+            .map(|t| ui.painter().layout_no_wrap((*t).to_owned(), egui::TextStyle::Body.resolve(ui.style()), Color32::WHITE).size().x)
+            .fold(0.0, f32::max);
+        egui::Grid::new("bvh-node").num_columns(2).striped(true).min_col_width(label_width + 8.0).show(ui, |ui| {
             let mut row = |label: &str, value: String| {
-                ui.label(label);
-                ui.label(value);
+                ui.add(egui::Label::new(label).extend());
+                ui.add(egui::Label::new(value).extend());
                 ui.end_row();
             };
             row("Node", format!("{} #{id} · depth {}", if leaf { "leaf" } else { "internal" }, node.depth));
@@ -609,7 +817,7 @@ impl BvhView {
     }
 
     /// The paper's pixel grid: hue for hit or miss, lightness for leaves visited. Clicking picks the nearest traced pixel.
-    fn pixel_grid(&mut self, ui: &mut Ui, bvh: &BvhRun, end_cycle: u64, width: f32) {
+    fn pixel_grid(&mut self, ui: &mut Ui, bvh: &BvhRun, end_cycle: u64, width: f32, max_height: f32) {
         let (w, h) = (bvh.width as usize, bvh.height as usize);
         if w == 0 || h == 0 {
             return;
@@ -626,7 +834,7 @@ impl BvhView {
             self.grid_key = Some(key);
         }
         let texture = self.grid.as_ref().unwrap();
-        let scale = (width / w as f32).min(240.0 / h as f32);
+        let scale = (width / w as f32).min(max_height.max(80.0) / h as f32);
         let size = vec2(w as f32 * scale, h as f32 * scale);
         let response = ui.add(egui::Image::new(texture).fit_to_exact_size(size).sense(Sense::click()));
         let rect = response.rect;
@@ -678,6 +886,15 @@ impl BvhView {
             painter.rect_stroke(Rect::from_center_size(c, vec2(half, half) * 2.0), 0.0, Stroke::new(2.0, HOVER), StrokeKind::Outside);
         }
 
+        // the traced pixel nearest the pointer, whose ray the 3D view draws (a frame later, so ask for one)
+        let hover_pixel = response.hover_pos().and_then(|p| {
+            let (x, y) = to_pixel(p);
+            bvh.nearest_traced(x, y)
+        });
+        if hover_pixel != self.hover_pixel {
+            self.hover_pixel = hover_pixel;
+            ui.ctx().request_repaint();
+        }
         if let Some(p) = response.hover_pos() {
             let (x, y) = to_pixel(p);
             let pixel = y * bvh.width + x;
@@ -786,6 +1003,20 @@ fn color_bar(ui: &mut Ui, color: impl Fn(f32) -> Color32) {
 fn fetch_color(count: u32, max: u32, background: Color32) -> Color32 {
     let t = if max > 1 { (count.saturating_sub(1)) as f32 / (max - 1) as f32 } else { 1.0 };
     background.lerp_to_gamma(HOVER, 0.35 + 0.65 * t.clamp(0.0, 1.0))
+}
+
+/// Leaves under `node` (the node itself if it is one).
+fn subtree_leaves(topology: &Topology, node: u32) -> impl Iterator<Item = u32> + '_ {
+    let mut stack = vec![node];
+    std::iter::from_fn(move || {
+        while let Some(id) = stack.pop() {
+            if topology.is_leaf(id) {
+                return Some(id);
+            }
+            stack.extend_from_slice(topology.children(id));
+        }
+        None
+    })
 }
 
 /// Relative luminance in 0..=1, to pick text that reads on a fill.
@@ -927,6 +1158,20 @@ mod tests {
         let bg = Color32::BLACK;
         assert_ne!(fetch_color(1, 2, bg), fetch_color(2, 2, bg), "more fetches, brighter");
         assert_eq!(fetch_color(2, 2, bg), bg.lerp_to_gamma(HOVER, 1.0));
+    }
+
+    #[test]
+    fn subtree_leaves_walks_down_to_the_leaves() {
+        use crate::bvh::{Topology, tests::sample_topology};
+        // root 0 has internal 1 and leaf 2; 1 has leaves 3 and 4
+        let topology = Topology::decode(&sample_topology()).unwrap();
+        let mut all: Vec<u32> = subtree_leaves(&topology, 0).collect();
+        all.sort();
+        assert_eq!(all, [2, 3, 4]);
+        let mut under_1: Vec<u32> = subtree_leaves(&topology, 1).collect();
+        under_1.sort();
+        assert_eq!(under_1, [3, 4]);
+        assert_eq!(subtree_leaves(&topology, 2).collect::<Vec<_>>(), [2], "a leaf is its own subtree");
     }
 
     #[test]

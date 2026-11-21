@@ -272,6 +272,8 @@ pub struct BvhRun {
     pub traces: HashMap<u32, Trace>,
     /// Most leaves any hitting / missing ray visited, for the pixel grid's color scales.
     pub max_leaves: [u16; 2],
+    /// The scene, for the 3D view; absent from older Arches builds.
+    pub mesh: Option<Mesh>,
 }
 
 impl BvhRun {
@@ -442,6 +444,119 @@ pub fn ranges(values: &[u32]) -> String {
         i += 1;
     }
     out
+}
+
+/// Arches' `rtm::Camera`: a ray through image coordinates `u`, `v` in -0.5..=0.5 (y up) has direction
+/// `x * u + y * v - z` from `position`. `x` and `y` are scaled by the field of view and aspect.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ArchesCamera {
+    pub position: [f32; 3],
+    pub x: [f32; 3],
+    pub y: [f32; 3],
+    pub z: [f32; 3],
+}
+
+impl ArchesCamera {
+    /// Direction of the primary ray through the center of pixel `(px, py)` of a `width` x `height` frame.
+    pub fn ray_direction(&self, px: u32, py: u32, width: u32, height: u32) -> [f32; 3] {
+        let u = (px as f32 + 0.5) / width as f32 - 0.5;
+        let v = (py as f32 + 0.5) / height as f32 - 0.5;
+        std::array::from_fn(|k| self.x[k] * u + self.y[k] * v - self.z[k])
+    }
+}
+
+/// The scene from the MESH message: the camera and every triangle, in BVH leaf order.
+#[derive(Debug, Clone, Default)]
+pub struct Mesh {
+    pub camera: ArchesCamera,
+    pub bounds: [[f32; 3]; 2],
+    /// Three vertices per triangle, dequantized.
+    pub vertices: Vec<[f32; 3]>,
+    /// Leaf `l`'s triangles are `leaf_first[l]..leaf_first[l + 1]`, filled in by [`Mesh::link`].
+    pub leaf_first: Vec<u32>,
+}
+
+impl Mesh {
+    pub fn decode(payload: &[u8]) -> anyhow::Result<Self> {
+        let mut r = Reader::new(payload);
+        let version = r.u32()?;
+        if version != 1 {
+            bail!("unsupported MESH version {version}");
+        }
+        let mut vec3 = || -> anyhow::Result<[f32; 3]> { Ok([r.f32()?, r.f32()?, r.f32()?]) };
+        let camera = ArchesCamera { position: vec3()?, x: vec3()?, y: vec3()?, z: vec3()? };
+        let bounds = [vec3()?, vec3()?];
+        let count = r.count(18)?;
+        let scale: [f32; 3] = std::array::from_fn(|k| (bounds[1][k] - bounds[0][k]) / 65535.0);
+        let mut vertices = Vec::with_capacity(count * 3);
+        for _ in 0..count * 3 {
+            let q = [r.u16()?, r.u16()?, r.u16()?];
+            vertices.push(std::array::from_fn(|k| bounds[0][k] + q[k] as f32 * scale[k]));
+        }
+        if !r.is_empty() {
+            bail!("{} trailing bytes", r.remaining());
+        }
+        Ok(Self { camera, bounds, vertices, leaf_first: Vec::new() })
+    }
+
+    pub fn triangles(&self) -> usize {
+        self.vertices.len() / 3
+    }
+
+    /// Maps leaves to their triangles; fails if the mesh doesn't hold exactly the leaves' triangles.
+    pub fn link(&mut self, topology: &Topology) -> anyhow::Result<()> {
+        let mut first = Vec::with_capacity(topology.leaves() as usize + 1);
+        let mut at = 0u32;
+        for leaf in topology.internal..topology.len() as u32 {
+            first.push(at);
+            at += topology.nodes[leaf as usize].tri_count as u32;
+        }
+        first.push(at);
+        if at as usize != self.triangles() {
+            bail!("MESH has {} triangles, the BVH's leaves {at}", self.triangles());
+        }
+        self.leaf_first = first;
+        Ok(())
+    }
+
+    /// Triangle indices of leaf node `id`.
+    pub fn leaf_triangles(&self, topology: &Topology, id: u32) -> std::ops::Range<usize> {
+        let l = (id - topology.internal) as usize;
+        match (self.leaf_first.get(l), self.leaf_first.get(l + 1)) {
+            (Some(&a), Some(&b)) => a as usize..b as usize,
+            _ => 0..0,
+        }
+    }
+
+    /// Distance along `dir` (not normalized) to the closest of `tris` the ray hits.
+    pub fn intersect(&self, origin: [f32; 3], dir: [f32; 3], tris: impl Iterator<Item = usize>) -> Option<f32> {
+        let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let mut best: Option<f32> = None;
+        for t in tris {
+            let [v0, v1, v2] = [self.vertices[3 * t], self.vertices[3 * t + 1], self.vertices[3 * t + 2]];
+            let (e1, e2) = (sub(v1, v0), sub(v2, v0));
+            let p = cross(dir, e2);
+            let det = dot(e1, p);
+            if det.abs() < 1e-12 {
+                continue;
+            }
+            let s = sub(origin, v0);
+            let u = dot(s, p) / det;
+            let q = cross(s, e1);
+            let v = dot(dir, q) / det;
+            let eps = 1e-4;
+            if u < -eps || v < -eps || u + v > 1.0 + eps {
+                continue;
+            }
+            let dist = dot(e2, q) / det;
+            if dist > 0.0 && best.is_none_or(|b| dist < b) {
+                best = Some(dist);
+            }
+        }
+        best
+    }
 }
 
 struct Reader<'a> {

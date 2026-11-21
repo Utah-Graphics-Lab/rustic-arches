@@ -117,7 +117,7 @@ impl Run {
                     list.sort_by_key(|b| b.cycle);
                     run.bookmarks = list;
                 }
-                (Some(message @ (Message::Bvh(_) | Message::BvhStats(_))), Some(run)) => run.ingest_bvh(message),
+                (Some(message @ (Message::Bvh(_) | Message::BvhStats(_) | Message::Mesh(_))), Some(run)) => run.ingest_bvh(message),
                 _ => {}
             }
         }
@@ -188,7 +188,7 @@ impl Run {
         self.last = Some(stats);
     }
 
-    /// Takes a BVH or BVH_STATS message; anything else is ignored.
+    /// Takes a BVH, BVH_STATS or MESH message; anything else is ignored.
     pub fn ingest_bvh(&mut self, message: Message) {
         match message {
             Message::Bvh(topology) => {
@@ -197,6 +197,14 @@ impl Run {
             Message::BvhStats(interval) => {
                 if let Some(bvh) = &mut self.bvh {
                     bvh.ingest(*interval);
+                }
+            }
+            Message::Mesh(mut mesh) => {
+                if let Some(bvh) = &mut self.bvh {
+                    match mesh.link(&bvh.topology) {
+                        Ok(()) => bvh.mesh = Some(*mesh),
+                        Err(e) => eprintln!("ignoring the mesh: {e:#}"),
+                    }
                 }
             }
             _ => {}

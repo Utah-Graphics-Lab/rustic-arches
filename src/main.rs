@@ -4,6 +4,7 @@ mod analysis;
 mod app;
 mod bvh;
 mod bvh_view;
+mod viewport;
 mod diagram;
 mod export;
 mod frames;
@@ -114,7 +115,9 @@ fn main() -> anyhow::Result<()> {
             if let Some(path) = args.replay {
                 net::spawn_replay(feed.clone(), path, Some(args.replay_interval));
             }
-            Ok(Box::new(app::ArchesApp::new(rx, feed, args.tab, cc.storage)))
+            let mut app = app::ArchesApp::new(rx, feed, args.tab, cc.storage);
+            app.render_state = cc.wgpu_render_state.clone();
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))

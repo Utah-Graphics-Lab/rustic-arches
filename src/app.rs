@@ -117,6 +117,8 @@ pub struct ArchesApp {
     units_view: UnitsView,
     diagram_view: DiagramView,
     bvh_view: BvhView,
+    /// For the BVH tab's 3D view.
+    pub render_state: Option<eframe::egui_wgpu::RenderState>,
     /// Interval shown by the Units and Architecture tabs.
     selection: Selection,
     /// The bookmarks changed since they were last appended to the recording.
@@ -176,6 +178,7 @@ impl ArchesApp {
                 view
             },
             diagram_view: DiagramView { overlay: settings.diagram_overlay },
+            render_state: None,
             bvh_view: {
                 let mut view = BvhView::default();
                 view.area = settings.bvh_area;
@@ -524,7 +527,7 @@ impl ArchesApp {
                 None => self.note("STATS before HELLO, ignored".to_owned()),
             },
             Message::Frame(frame) => self.add_frame(frame),
-            message @ (Message::Bvh(_) | Message::BvhStats(_)) => {
+            message @ (Message::Bvh(_) | Message::BvhStats(_) | Message::Mesh(_)) => {
                 if let Some(run) = &mut self.run {
                     run.ingest_bvh(message);
                 }
@@ -786,7 +789,7 @@ impl ArchesApp {
             }
             Tab::Architecture => self.diagram_view.show(ui, run, &mut self.selection),
             Tab::Summary => memory_chart::show(ui, run, &mut self.selection),
-            Tab::Bvh => self.bvh_view.show(ui, run, &mut self.selection),
+            Tab::Bvh => self.bvh_view.show(ui, run, &mut self.selection, self.render_state.as_ref()),
         }
     }
 
