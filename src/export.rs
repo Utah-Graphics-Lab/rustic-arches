@@ -1,4 +1,5 @@
-//! File ▸ Export: the time series of a run, or the per-unit data of the intervals on view, as CSV or JSON.
+//! File ▸ Export: the time series of a run, the per-unit data of the intervals on view, or the BVH data
+//! the treemap shows, as CSV or JSON.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -6,6 +7,7 @@ use std::path::Path;
 
 use serde_json::{Map, Value, json};
 
+use crate::bvh::{self, BvhRun, NONE};
 use crate::model::{Run, Series};
 use crate::selection::Selection;
 use crate::units::{self, Kind, Metric, Sample};
@@ -160,6 +162,126 @@ pub fn units(run: &Run, selection: &mut Selection, json: bool) -> Option<String>
     Some(out)
 }
 
+/// Columns of the BVH node table.
+const NODE_COLUMNS: &str = "id,parent,depth,leaf,children,triangles,triangle_area,surface_area,min_x,min_y,min_z,max_x,max_y,max_z,visits,wasted,tri_tests,subtree_tri_tests,sectors_dram,sectors_l1d,sectors_l2,sectors_l3";
+
+/// Every BVH node with its counters summed the way the treemap sums them: from the start of the frame to
+/// the end of the interval on view (the whole run when following), or over just the range picked. JSON also
+/// holds the cost of each pixel whose ray finished by then and the node-visit sequence of each traced one.
+/// `None` for a run without BVH data.
+pub fn bvh(run: &Run, selection: &mut Selection, json: bool) -> Option<String> {
+    let bvh = run.bvh.as_ref()?;
+    selection.update(&run.units);
+    let span = selection.cycles(&run.units);
+    let (agg, start, end) = match (selection.range(), span) {
+        (Some(_), Some((start, end))) => (bvh.sum(Some((start, end))), start, end),
+        (_, Some((_, end))) => (bvh.sum_first(bvh.intervals_until(end)), 0, end),
+        // the whole run: the last BVH interval may end after the last STATS one
+        (_, None) => (bvh.sum_first(bvh.intervals.len()), 0, bvh.intervals.last().map_or(run.cycle(), |i| i.0.max(run.cycle()))),
+    };
+    let topology = &bvh.topology;
+
+    let nodes = (0..topology.len() as u32).map(|id| {
+        let n = &topology.nodes[id as usize];
+        let c = &agg.nodes[id as usize];
+        let [dram, l1d, l2, l3] = c.served;
+        (id, n, c, agg.subtree_tri_tests[id as usize], [dram, l1d, l2, l3])
+    });
+
+    if !json {
+        let mut out = String::from(NODE_COLUMNS);
+        out += "
+";
+        for (id, n, c, subtree_tests, served) in nodes {
+            let parent = if n.parent == NONE { String::new() } else { n.parent.to_string() };
+            let [x0, y0, z0, x1, y1, z1] = n.bounds;
+            writeln!(
+                out,
+                "{id},{parent},{},{},{},{},{},{},{x0},{y0},{z0},{x1},{y1},{z1},{},{},{},{subtree_tests},{},{},{},{}",
+                n.depth,
+                u8::from(topology.is_leaf(id)),
+                topology.children(id).len(),
+                n.subtree_tris,
+                n.subtree_area,
+                topology.surface_area(id),
+                c.visits,
+                c.wasted,
+                c.tri_tests,
+                served[0],
+                served[1],
+                served[2],
+                served[3],
+            )
+            .unwrap();
+        }
+        return Some(out);
+    }
+
+    let nodes: Vec<Value> = nodes
+        .map(|(id, n, c, subtree_tests, served)| {
+            json!({
+                "id": id,
+                "parent": (n.parent != NONE).then_some(n.parent),
+                "depth": n.depth,
+                "leaf": topology.is_leaf(id),
+                "children": topology.children(id),
+                "triangles": n.subtree_tris,
+                "triangle_area": n.subtree_area,
+                "surface_area": topology.surface_area(id),
+                "bounds": { "min": &n.bounds[..3], "max": &n.bounds[3..] },
+                "visits": c.visits,
+                "wasted": c.wasted,
+                "tri_tests": c.tri_tests,
+                "subtree_tri_tests": subtree_tests,
+                "sectors": bvh::SERVED_LABELS.iter().zip(served).map(|(l, s)| ((*l).to_owned(), json!(s))).collect::<Map<_, _>>(),
+            })
+        })
+        .collect();
+    let leaf = |id: u32| (id != NONE).then_some(id);
+    let pixels: Vec<Value> = finished(bvh, end)
+        .map(|(pixel, cost)| {
+            let (x, y) = bvh.pixel_xy(pixel);
+            json!({ "pixel": pixel, "x": x, "y": y, "hit": cost.hit, "nodes": cost.nodes, "leaves": cost.leaves, "cycle": cost.cycle })
+        })
+        .collect();
+    let mut traced: Vec<_> = bvh.traces.values().filter(|t| finished_by(bvh, t.pixel, end)).collect();
+    traced.sort_by_key(|t| t.pixel);
+    let traces: Vec<Value> = traced
+        .into_iter()
+        .map(|t| {
+            let (x, y) = bvh.pixel_xy(t.pixel);
+            json!({ "pixel": t.pixel, "x": x, "y": y, "hit_leaf": leaf(t.hit_leaf), "visits": t.visits })
+        })
+        .collect();
+    let doc = json!({
+        "run": run_info(run),
+        "cycle_start": start,
+        "cycle_end": end,
+        "tree": {
+            "width": topology.width,
+            "internal_nodes": topology.internal,
+            "leaves": topology.leaves(),
+            "max_depth": topology.max_depth,
+            "trace_stride": topology.trace_stride,
+        },
+        "nodes": nodes,
+        "pixels_note": "y counts up from the bottom row, as Arches generates rays",
+        "pixels": pixels,
+        "traces": traces,
+    });
+    // compact: a quarter of a million nodes would take several times the space pretty-printed
+    Some(serde_json::to_string(&doc).expect("JSON"))
+}
+
+/// Pixels whose ray finished by `end`, in pixel order.
+fn finished(bvh: &BvhRun, end: u64) -> impl Iterator<Item = (u32, bvh::PixelCost)> + '_ {
+    bvh.pixels.iter().enumerate().filter_map(move |(i, c)| c.filter(|c| c.cycle <= end).map(|c| (i as u32, c)))
+}
+
+fn finished_by(bvh: &BvhRun, pixel: u32, end: u64) -> bool {
+    bvh.pixels.get(pixel as usize).copied().flatten().is_some_and(|c| c.cycle <= end)
+}
+
 /// A counter: field name, what it counts, and one value per unit.
 type Field<'a> = (&'static str, &'static str, &'a Vec<u64>);
 
@@ -248,5 +370,34 @@ mod tests {
         let doc: Value = serde_json::from_str(&time_series(&run, true)).unwrap();
         assert_eq!(doc["intervals"][0]["ipc"], json!(2.0));
         assert_eq!(doc["intervals"][1]["ipc"], Value::Null);
+    }
+
+    #[test]
+    fn bvh_exports_nodes_pixels_and_traces() {
+        use crate::bvh::{Interval, Topology, tests::{sample_interval, sample_topology}};
+        let mut run = Run::default();
+        assert!(bvh(&run, &mut Selection::default(), false).is_none());
+        let mut data = BvhRun::new(Topology::decode(&sample_topology()).unwrap(), 8, 8);
+        data.ingest(Interval::decode(&sample_interval(100)).unwrap());
+        data.ingest(Interval::decode(&sample_interval(200)).unwrap());
+        run.bvh = Some(data);
+
+        let csv = bvh(&run, &mut Selection::default(), false).unwrap();
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 6, "{csv}");
+        let columns: Vec<&str> = lines[0].split(',').collect();
+        let root: Vec<&str> = lines[1].split(',').collect();
+        let col = |name: &str| columns.iter().position(|c| *c == name).unwrap();
+        assert_eq!(root[col("parent")], "");
+        assert_eq!(root[col("visits")], "10");
+        assert_eq!(root[col("triangles")], "7");
+
+        let doc: Value = serde_json::from_str(&bvh(&run, &mut Selection::default(), true).unwrap()).unwrap();
+        assert_eq!(doc["nodes"].as_array().unwrap().len(), 5);
+        assert_eq!(doc["nodes"][0]["visits"], json!(10));
+        assert_eq!(doc["nodes"][1]["children"], json!([3, 4]));
+        assert_eq!(doc["pixels"][0]["pixel"], json!(0));
+        assert_eq!(doc["pixels"][0]["hit"], json!(true));
+        assert_eq!(doc["traces"][0]["visits"], json!([0, 1, 3, 1, 4, 3]));
     }
 }

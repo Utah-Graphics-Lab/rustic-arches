@@ -70,6 +70,14 @@ struct Alert {
     critical: bool,
 }
 
+/// What File ▸ Export writes.
+#[derive(Clone, Copy)]
+enum Export {
+    Series,
+    Units,
+    Bvh,
+}
+
 enum Status {
     Starting,
     Listening(String),
@@ -242,15 +250,24 @@ impl ArchesApp {
         self.run.as_ref().map_or_else(|| "rustic-arches".to_owned(), file_stem)
     }
 
-    fn export_dialog(&mut self, frame: &eframe::Frame, per_unit: bool) {
+    fn export_dialog(&mut self, frame: &eframe::Frame, what: Export) {
         let Some(run) = &self.run else { return };
-        let suffix = match (per_unit, self.selection.cycles(&run.units)) {
-            (false, _) => "series".to_owned(),
-            (true, Some((start, end))) => format!("units-{start}-{end}"),
-            (true, None) => "units-whole-run".to_owned(),
+        let span = self.selection.cycles(&run.units);
+        let suffix = match (what, span) {
+            (Export::Series, _) => "series".to_owned(),
+            (Export::Units, Some((start, end))) => format!("units-{start}-{end}"),
+            (Export::Units, None) => "units-whole-run".to_owned(),
+            (Export::Bvh, Some((start, end))) if self.selection.range().is_some() => format!("bvh-{start}-{end}"),
+            (Export::Bvh, Some((_, end))) => format!("bvh-to-{end}"),
+            (Export::Bvh, None) => "bvh-whole-run".to_owned(),
+        };
+        let title = match what {
+            Export::Series => "Export time series",
+            Export::Units => "Export per-unit data on view",
+            Export::Bvh => "Export BVH data on view",
         };
         let picked = file_dialog(frame)
-            .set_title(if per_unit { "Export per-unit data on view" } else { "Export time series" })
+            .set_title(title)
             .set_file_name(format!("{}-{suffix}.csv", file_stem(run)))
             .add_filter("CSV", &["csv"])
             .add_filter("JSON", &["json"])
@@ -260,7 +277,11 @@ impl ArchesApp {
             path.set_extension("csv");
         }
         let json = export::is_json(&path);
-        let text = if per_unit { export::units(run, &mut self.selection, json) } else { Some(export::time_series(run, json)) };
+        let text = match what {
+            Export::Series => Some(export::time_series(run, json)),
+            Export::Units => export::units(run, &mut self.selection, json),
+            Export::Bvh => export::bvh(run, &mut self.selection, json),
+        };
         let name = path.display().to_string();
         let result = match text {
             None => Err("nothing to export yet".to_owned()),
@@ -844,7 +865,7 @@ impl eframe::App for ArchesApp {
         }
 
         let mut open = ctx.input_mut(|i| i.consume_shortcut(&OPEN));
-        let (mut export_series, mut export_units) = (false, false);
+        let (mut export_series, mut export_units, mut export_bvh) = (false, false, false);
         let mut reopen = None;
         let mut save = ctx.input_mut(|i| i.consume_shortcut(&SAVE)) && can_save;
         let mut compare = false;
@@ -887,6 +908,13 @@ impl eframe::App for ArchesApp {
                             .add_enabled(has_run, egui::Button::new("Per-unit data on view…"))
                             .on_hover_text("Every heatmap metric and raw counter of every unit, over the interval or range on view, as CSV or JSON")
                             .clicked();
+                        let has_bvh = self.run.as_ref().is_some_and(|r| r.bvh.is_some());
+                        export_bvh |= ui
+                            .add_enabled(has_bvh, egui::Button::new("BVH data on view…"))
+                            .on_hover_text(
+                                "Every BVH node with its counters summed like the treemap's (from the start of the frame to the interval on view, or over a picked range), as CSV.                                  JSON also holds each finished pixel's cost and each traced ray's node-visit sequence",
+                            )
+                            .clicked();
                         ui.separator();
                         ui.weak("Right-click a chart or heatmap to export it as PNG or SVG, or the framebuffer to save it as PNG");
                     });
@@ -925,8 +953,9 @@ impl eframe::App for ArchesApp {
             self.save_dialog(frame);
         } else if compare {
             self.compare_dialog(frame, &ctx);
-        } else if export_series || export_units {
-            self.export_dialog(frame, export_units);
+        } else if export_series || export_units || export_bvh {
+            let what = if export_units { Export::Units } else if export_bvh { Export::Bvh } else { Export::Series };
+            self.export_dialog(frame, what);
         } else if let Some(path) = reopen.or(dropped) {
             self.open_file(path);
         }

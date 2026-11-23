@@ -48,7 +48,7 @@ Based on Madan & Nobre, [Visualizing Query Traversals Over Bounding Volume Hiera
 - [x] Trace mode: click a sampled pixel to color visited nodes with a blue colormap by traversal order, label each with its leaf-visit index range, and outline the closest-hit node
 - [x] Hovered node panel with its stats
 - [x] Hovering a treemap cell highlights the traced pixels by how often their rays fetched that node
-- [ ] Keep BVH and trace data in saved recordings and include them in export
+- [x] Keep BVH and trace data in saved recordings (they store the raw stream) and include them in export: File ▸ Export ▸ BVH data on view… writes every node with its counters summed like the treemap's, as CSV; JSON adds each finished pixel's cost and each traced ray's visit sequence
 
 ### 3D mesh viewport
 - [x] Arches: MESH message sent once after the BVH topology: triangles in BVH order, positions quantized to 16 bits over the scene bounds, plus the camera (position, target, up, field of view)

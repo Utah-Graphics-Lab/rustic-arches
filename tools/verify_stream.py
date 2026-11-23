@@ -307,6 +307,9 @@ def main(stream_path, log_path, png_path=None):
     done = next((json.loads(p) for t, p in messages if t == DONE), None)
     clock = hello["core_clock_hz"]
     c = Checker()
+    # cache levels the stream carries (builds without an L3 leave it out)
+    levels = [(level, key) for level, key in (("L3", "l3"), ("L2", "l2"), ("L1d", "l1d")) if stats and key in stats[0]]
+    keys = [key for _, key in levels]
 
     # 1. per-interval rates vs the console report for the same cycle
     reports = parse_intervals(log)
@@ -323,7 +326,7 @@ def main(stream_path, log_path, png_path=None):
         # console prints %.1f / %.2f, so allow half a unit in the last place plus float slop
         c.close(f"{at} DRAM GB/s", s["dram"]["bytes_read"] / (cycles / clock) / 1e9, r["dram_gbps"], 0.051)
         c.close(f"{at} DRAM util", pct(s["dram"]["bytes_read"] / cycles, hello["dram"]["peak_bytes_per_cycle"]), r["dram_util"], 0.0051)
-        for level, key in (("L3", "l3"), ("L2", "l2"), ("L1d", "l1d")):
+        for level, key in levels:
             log_ = s[key]
             c.close(f"{at} {level} B/clk", log_["bytes_read"] / cycles, r[f"{level}_bpc"], 0.051)
             c.close(f"{at} {level} util", pct(log_["bytes_read"] / cycles, hello[key]["peak_bytes_per_cycle"]), r[f"{level}_util"], 0.0051)
@@ -342,7 +345,7 @@ def main(stream_path, log_path, png_path=None):
         units, at = s.get("units"), f"cycle {s['cycle']}"
         if not units:
             continue
-        for key in ("l1d", "l2", "l3"):
+        for key in keys:
             for field in ("hits", "half_misses", "misses", "mshr_stalls", "bytes_read"):
                 c.equal(f"{at} per-unit {key} {field}", sum(units[key][field]), s[key][field])
         for field in ("bytes_read", "loads", "stores"):
@@ -365,7 +368,8 @@ def main(stream_path, log_path, png_path=None):
     dram = section(log, "DRAM")
     for field, label in (("loads", "Loads"), ("stores", "Stores"), ("unique_rows", "Unique Rows")):
         c.equal(f"total DRAM {label}", total(["dram", field]), counter(dram, label))
-    for name, key in (("L3$", "l3"), ("L2$", "l2"), ("L1d$", "l1d")):
+    for level, key in levels:
+        name = f"{level}$"
         text = section(log, name)
         for field, label in (("hits", "Hits"), ("half_misses", "Half Misses"), ("misses", "Misses"), ("mshr_stalls", "MSHR Stalls")):
             c.equal(f"total {name} {label}", total([key, field]), counter(text, label))
@@ -399,7 +403,7 @@ def main(stream_path, log_path, png_path=None):
         c.equal("total L1d$ requests by source = accesses + uncached", accepted, cached + total(["l1d", "uncached_requests"]))
         # stores bypass the caches, so each level passes on the same bytes, and DRAM writes them
         written = unit_total("l1d", "bytes_written")
-        for key in ("l2", "l3"):
+        for key in (k for k in keys if k != "l1d"):
             c.equal(f"total {key} bytes written = L1d$ bytes written", unit_total(key, "bytes_written"), written)
         c.equal("total DRAM bytes written = L1d$ bytes written", total(["dram", "bytes_written"]), written)
 
