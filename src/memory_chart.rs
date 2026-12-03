@@ -1,14 +1,14 @@
 //! The "Summary" tab: a memory chart of the selected interval or the whole run, laid out and
 //! colored like the Nsight Compute memory chart (docs/memory-chart-example.png). Instruction
 //! types are green boxes, hardware units navy blocks, and every link is colored by the bandwidth
-//! it uses as a share of peak; idle links are black.
+//! it uses as a share of peak; idle links are black. A roofline follows it (see [`crate::roofline`]).
 
 use std::f32::consts::FRAC_PI_2;
 
 use eframe::egui::epaint::TextShape;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, vec2};
 
-use crate::model::Run;
+use crate::model::{Baseline, Run};
 use crate::protocol::Hello;
 use crate::units::{self, Sample};
 use crate::selection::Selection;
@@ -287,7 +287,7 @@ struct Hover {
     props: Vec<(String, String)>,
 }
 
-pub fn show(ui: &mut Ui, run: &Run, selection: &mut Selection) {
+pub fn show(ui: &mut Ui, run: &Run, selection: &mut Selection, baseline: Option<&Baseline>) {
     let hello = &run.hello;
     let history = &run.units;
     if history.intervals.is_empty() {
@@ -332,6 +332,7 @@ pub fn show(ui: &mut Ui, run: &Run, selection: &mut Selection) {
         }
 
         ui.add_space(12.0);
+        crate::roofline::show(ui, &sample, hello, baseline, WIDTH * scale);
         crate::app::instruction_table(ui, run);
     });
 }

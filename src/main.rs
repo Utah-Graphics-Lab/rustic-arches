@@ -15,6 +15,7 @@ mod net;
 mod protocol;
 mod selection;
 mod snapshot;
+mod roofline;
 mod summary;
 mod svg;
 mod units;

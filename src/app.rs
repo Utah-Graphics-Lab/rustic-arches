@@ -809,7 +809,7 @@ impl ArchesApp {
                 egui::ScrollArea::vertical().show(ui, |ui| self.units_view.show(ui, run, &mut self.selection));
             }
             Tab::Architecture => self.diagram_view.show(ui, run, &mut self.selection),
-            Tab::Summary => memory_chart::show(ui, run, &mut self.selection),
+            Tab::Summary => memory_chart::show(ui, run, &mut self.selection, self.baseline.as_ref()),
             Tab::Bvh => self.bvh_view.show(ui, run, &mut self.selection, self.render_state.as_ref()),
         }
     }
@@ -1195,7 +1195,7 @@ fn chart(ui: &mut Ui, markers: &Marks, title: &str, unit: &str, lines: &[(&str, 
 }
 
 /// Fixed color per unit so the same unit reads the same in every chart.
-fn series_color(name: &str) -> Color32 {
+pub fn series_color(name: &str) -> Color32 {
     match name {
         "DRAM" => Color32::from_rgb(230, 90, 80),
         "L3$" => Color32::from_rgb(120, 200, 90),
