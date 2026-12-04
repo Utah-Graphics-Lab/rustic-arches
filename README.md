@@ -33,7 +33,7 @@ Bump `version` in `Cargo.toml`, commit, then push a matching tag:
 git tag v0.2.0 && git push origin v0.2.0
 ```
 
-The Release workflow (`.github/workflows/release.yml`) builds Windows x64, macOS (Apple Silicon) and Linux x64 and attaches them to a draft release; review the notes on the Releases page and publish it. The workflow fails if the tag doesn't match the `Cargo.toml` version. The macOS app is not signed, so on first launch right-click it and choose **Open**, or run `xattr -dr com.apple.quarantine "Rustic Arches.app"`.
+The Release workflow (`.github/workflows/release.yml`) builds Windows x64, macOS (Apple Silicon) and Linux x64 and attaches them to a draft release; review the notes on the Releases page and publish it. The workflow fails if the tag doesn't match the `Cargo.toml` version. It can also be started by hand from the Actions tab (**Release ▸ Run workflow**), which builds the chosen branch into a draft release for the `Cargo.toml` version. The macOS app is not signed, so on first launch right-click it and choose **Open**, or run `xattr -dr com.apple.quarantine "Rustic Arches.app"`.
 
 ## Views
 

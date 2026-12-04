@@ -4,11 +4,16 @@
 #   git tag v0.2.0 && git push origin v0.2.0
 #
 # Then open the draft on the Releases page, edit the notes and publish it.
+#
+# It can also be started from the Actions tab (Run workflow). A manual run builds the
+# branch you pick and attaches the builds to a draft release for v<Cargo.toml version>,
+# creating that tag at the built commit when the draft is published if it doesn't exist.
 name: Release
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -19,15 +24,19 @@ env:
 jobs:
   check-version:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
-      - name: Tag matches Cargo.toml version
+      - name: Release tag from Cargo.toml version
+        id: version
         run: |
-          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+          tag="v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$tag" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version ${tag#v}"
             exit 1
           fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   build:
     needs: check-version
@@ -42,6 +51,8 @@ jobs:
           - os: ubuntu-22.04
             name: linux-x64
     runs-on: ${{ matrix.os }}
+    env:
+      TAG: ${{ needs.check-version.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
 
@@ -64,7 +75,7 @@ jobs:
         run: |
           cargo build --release --locked
           mkdir dist
-          7z a "dist/RusticArches-$GITHUB_REF_NAME-${{ matrix.name }}.zip" \
+          7z a "dist/RusticArches-$TAG-${{ matrix.name }}.zip" \
             ./target/release/RusticArches.exe ./README.md
 
       - name: Build (macOS)
@@ -75,7 +86,7 @@ jobs:
           mkdir dist
           # ditto keeps the bundle's structure and permissions intact.
           ditto -c -k --keepParent "target/release/bundle/osx/Rustic Arches.app" \
-            "dist/RusticArches-$GITHUB_REF_NAME-${{ matrix.name }}.zip"
+            "dist/RusticArches-$TAG-${{ matrix.name }}.zip"
 
       - name: Build (Linux)
         if: runner.os == 'Linux'
@@ -83,7 +94,7 @@ jobs:
           cargo build --release --locked
           mkdir -p dist staging
           cp target/release/RusticArches README.md assets/icon.png staging/
-          tar -czf "dist/RusticArches-$GITHUB_REF_NAME-${{ matrix.name }}.tar.gz" -C staging .
+          tar -czf "dist/RusticArches-$TAG-${{ matrix.name }}.tar.gz" -C staging .
 
       - uses: actions/upload-artifact@v4
         with:
@@ -91,7 +102,7 @@ jobs:
           path: dist/*
 
   release:
-    needs: build
+    needs: [check-version, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -101,6 +112,8 @@ jobs:
 
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.check-version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           draft: true
           generate_release_notes: true
           files: dist/*
